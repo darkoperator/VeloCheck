@@ -10,6 +10,10 @@ use ZipState::{Damaged, Intact, Partial};
 const HASH: &str = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44";
 const OTHER_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const COMMAND: &str = r"Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\";
+const MEMORY_ACTION: &str = "Close other programs on the endpoint to free memory, then re-collect. If it fails again, collect fewer artifacts at a time.";
+const SAME_COPY: &str =
+    "If they are the same, the endpoint's copy is damaged too and you need to re-collect.";
+const NOT_COMPARED: &str = "The hash was not compared in this quick check.";
 const EXAMPLE_NOTE: &str = "E: is an example. The zip is written to the output folder, so changing only the temp folder may not help.";
 
 fn zip(state: ZipState) -> ZipReport {
@@ -140,6 +144,7 @@ fn intact_with_log_that_stopped_early_warns() {
     says(&d, "log is incomplete");
     says(&d, "likely");
     says(&d, "a full disk, a removed drive, or a stopped process");
+    advises(&d, "If the complete log also stops before the end:");
     advises(&d, COMMAND);
     assert_eq!(d.actions.len(), 1);
 }
@@ -228,26 +233,50 @@ fn damaged_after_a_complete_collection_fails() {
     let log = log(Complete, Some(OTHER_HASH));
     let d = check(Some(&zip(Damaged)), Some(&log), Fail);
     says(&d, "likely damaged after collection");
-    advises(&d, "Re-copy");
-    advises(&d, "SHA-256 of the endpoint's copy");
-    advises(&d, "`Container hash`");
+    assert!(!d.conclusion.contains(NOT_COMPARED), "{d:?}");
+    assert_eq!(
+        d.actions,
+        [
+            "Re-copy the zip from the endpoint. Before re-collecting, compare the SHA-256 of the endpoint's copy with the log's `Container hash`. If the endpoint's copy does not match the log either, re-collect."
+        ]
+    );
+}
+
+#[test]
+fn damaged_with_no_hash_in_the_log_compares_the_two_copies() {
+    for zip in [zip(Damaged), unhashed(Damaged)] {
+        let d = check(Some(&zip), Some(&log(Complete, None)), Fail);
+        says(&d, "after collection");
+        says(&d, "could not be confirmed");
+        assert!(!d.conclusion.contains(NOT_COMPARED), "{d:?}");
+        assert_eq!(
+            d.actions,
+            [format!(
+                "Re-copy the zip from the endpoint. Before re-collecting, compare the SHA-256 of the endpoint's copy with the SHA-256 of your copy. {SAME_COPY}"
+            )]
+        );
+    }
+}
+
+#[test]
+fn damaged_in_quick_mode_says_the_hash_was_not_compared() {
+    let d = check(Some(&unhashed(Damaged)), Some(&good_log()), Fail);
+    says(&d, "could not be confirmed");
+    says(&d, NOT_COMPARED);
+    advises(&d, "with the log's `Container hash`");
     never_advises(&d, "--tempdir");
 }
 
 #[test]
-fn damaged_with_no_comparable_hash_is_unconfirmed() {
-    let cases = [
-        (zip(Damaged), log(Complete, None)),
-        (unhashed(Damaged), good_log()),
-    ];
-    for (zip, log) in cases {
-        let d = check(Some(&zip), Some(&log), Fail);
-        says(&d, "after collection");
-        says(&d, "could not be confirmed");
-        advises(&d, "Re-copy");
-        advises(&d, "`Container hash`");
-        never_advises(&d, "--tempdir");
-    }
+fn partial_in_quick_mode_says_the_hash_was_not_compared() {
+    let zip = ZipReport {
+        sha256: None,
+        ..zip_with(Partial, &["quick"])
+    };
+    let d = check(Some(&zip), Some(&good_log()), Warn);
+    says(&d, NOT_COMPARED);
+    let d = check(Some(&zip), Some(&log(Complete, None)), Warn);
+    assert!(!d.conclusion.contains(NOT_COMPARED), "{d:?}");
 }
 
 #[test]
@@ -265,8 +294,10 @@ fn damaged_with_equal_hash_was_written_damaged() {
 #[test]
 fn damaged_with_log_that_stopped_early_fails() {
     let d = check(Some(&zip(Damaged)), Some(&log(StoppedEarly, None)), Fail);
-    says(&d, "likely");
-    says(&d, "a full disk, a removed drive, or a stopped process");
+    assert_eq!(
+        d.conclusion,
+        "The zip is damaged, and the log stops before the collection finished. The likely cause is that the collection was interrupted by a full disk, a removed drive, or a stopped process."
+    );
     advises(&d, COMMAND);
     advises(&d, EXAMPLE_NOTE);
 }
@@ -296,10 +327,45 @@ fn damaged_with_crash_or_memory_limit_names_it() {
     let starved = with(log(StoppedEarly, None), Severity::Critical, "memory-limit");
     let d = check(Some(&zip(Damaged)), Some(&starved), Fail);
     says(&d, "memory limit");
-    advises(&d, "Close other work");
-    advises(&d, "more free memory");
-    advises(&d, "re-collect");
-    never_advises(&d, "--");
+    assert_eq!(d.actions, [MEMORY_ACTION]);
+}
+
+#[test]
+fn memory_limit_and_crash_are_both_reported_memory_first() {
+    let both = with(
+        with(good_log(), Severity::Critical, "crash"),
+        Severity::Critical,
+        "memory-limit",
+    );
+    for (state, verdict) in [(Intact, Warn), (Damaged, Fail)] {
+        let d = check(Some(&zip(state)), Some(&both), verdict);
+        says(&d, "memory limit");
+        says(&d, "Title of crash");
+        assert_eq!(
+            d.actions,
+            [
+                MEMORY_ACTION,
+                "After re-collecting, run this check on the new capture."
+            ]
+        );
+    }
+}
+
+#[test]
+fn stated_cause_of_an_early_stop_replaces_the_disk_advice() {
+    for code in ["memory-limit", "crash"] {
+        let log = with(log(StoppedEarly, None), Severity::Critical, code);
+        let partial = zip_with(Partial, &["encrypted"]);
+        for zip in [Some(&zip(Intact)), Some(&partial), None] {
+            let d = check(zip, Some(&log), Warn);
+            advises(&d, "Get the complete `.log` from the endpoint.");
+            advises(&d, "e-collect");
+            never_advises(&d, "--tempdir");
+            never_advises(&d, "stops before the end");
+            assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+            assert!(!format!("{d:?}").contains("likely"), "{d:?}");
+        }
+    }
 }
 
 #[test]

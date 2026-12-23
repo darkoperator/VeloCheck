@@ -2,9 +2,7 @@
 //!
 //! A cause the log does not state is worded as "likely".
 
-use crate::model::{
-    Completion, Diagnosis, Finding, LogReport, Severity, Verdict, ZipReport, ZipState,
-};
+use crate::model::{Completion, Diagnosis, LogReport, Severity, Verdict, ZipReport, ZipState};
 
 /// Log findings that leave holes in an otherwise finished collection.
 const GAP_CODES: [&str; 4] = [
@@ -16,13 +14,14 @@ const GAP_CODES: [&str; 4] = [
 
 const RE_COLLECT_COMMAND: &str = r"`Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\`";
 const COMMAND_NOTE: &str = "E: is an example. The zip is written to the output folder, so changing only the temp folder may not help.";
+const HASH_NOT_COMPARED: &str = "The hash was not compared in this quick check.";
 const STOPPED_CAUSES: &str = "a full disk, a removed drive, or a stopped process";
 
 /// Something wrong that does not by itself mean the zip is damaged.
 struct Problem {
     /// Completes a sentence such as "The zip is intact, but ...".
     clause: String,
-    action: String,
+    actions: Vec<String>,
 }
 
 pub fn diagnose(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Diagnosis {
@@ -93,22 +92,25 @@ fn partial(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     if let Some(worst) = problems.first() {
         conclusion += &format!(" Also, {}.", worst.clause);
     }
+    if log.is_some_and(|log| hash_skipped(zip, log)) {
+        conclusion += &format!(" {HASH_NOT_COMPARED}");
+    }
     todo.extend(actions(problems));
     warn(conclusion, todo)
 }
 
 /// The first cause that applies wins, from the surest to the least sure.
 fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
-    let (conclusion, action) = match log {
+    let (mut conclusion, actions) = match log {
         Some(log) if log.out_of_space => stated_cause(disk_full(log)),
-        Some(log) if let Some(finding) = critical_finding(log) => stated_cause(critical(finding)),
+        Some(log) if let Some(problem) = critical(log) => stated_cause(problem),
         Some(log) if hashes_match(zip, log) == Some(true) => (
             "The zip is damaged but matches the log's hash, so it was damaged when it was written. The likely cause is a full disk.".to_string(),
-            re_collect_elsewhere(log),
+            vec![re_collect_elsewhere(log)],
         ),
         Some(log) if log.completion == Completion::StoppedEarly => (
-            format!("The zip is damaged because the collection stopped early. The likely cause is {STOPPED_CAUSES}."),
-            re_collect_elsewhere(log),
+            format!("The zip is damaged, and the log stops before the collection finished. The likely cause is that the collection was interrupted by {STOPPED_CAUSES}."),
+            vec![re_collect_elsewhere(log)],
         ),
         Some(log) if log.completion == Completion::Complete || log.container_hash.is_some() => {
             let conclusion = if hashes_match(zip, log) == Some(false) {
@@ -116,28 +118,41 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
             } else {
                 "The collection finished, but the zip is damaged. It was likely damaged after collection, but this could not be confirmed."
             };
-            let mut action = format!("Re-copy the zip from the endpoint. {}", compare_hashes());
-            if log.container_hash.is_none() {
-                action += " This log has no `Container hash` line, so compare it with the SHA-256 of your copy instead.";
-            }
-            (conclusion.to_string(), action)
+            (conclusion.to_string(), vec![re_copy(log)])
         }
         _ => (
             "The zip is damaged and the cause is unknown.".to_string(),
-            "Ask for the collection's `.log` file, and check the free space on the endpoint."
-                .to_string(),
+            vec![
+                "Ask for the collection's `.log` file, and check the free space on the endpoint."
+                    .to_string(),
+            ],
         ),
     };
+    if log.is_some_and(|log| hash_skipped(zip, log)) {
+        conclusion += &format!(" {HASH_NOT_COMPARED}");
+    }
     Diagnosis {
         verdict: Verdict::Fail,
         conclusion,
-        actions: vec![action],
+        actions,
     }
 }
 
-fn stated_cause(problem: Problem) -> (String, String) {
+fn re_copy(log: &LogReport) -> String {
+    let check = if log.container_hash.is_some() {
+        format!(
+            "{} If the endpoint's copy does not match the log either, re-collect.",
+            compare_hashes()
+        )
+    } else {
+        "Before re-collecting, compare the SHA-256 of the endpoint's copy with the SHA-256 of your copy. If they are the same, the endpoint's copy is damaged too and you need to re-collect.".to_string()
+    };
+    format!("Re-copy the zip from the endpoint. {check}")
+}
+
+fn stated_cause(problem: Problem) -> (String, Vec<String>) {
     let conclusion = format!("The zip is damaged, and {}.", problem.clause);
-    (conclusion, problem.action)
+    (conclusion, problem.actions)
 }
 
 fn without_zip(log: Option<&LogReport>) -> Diagnosis {
@@ -154,8 +169,7 @@ fn without_zip(log: Option<&LogReport>) -> Diagnosis {
             }
         };
         // The sentence above already covers a full disk and an early stop.
-        let other = critical_finding(log)
-            .map(critical)
+        let other = critical(log)
             .or_else(|| gaps(log))
             .filter(|_| !log.out_of_space);
         if let Some(other) = other {
@@ -173,25 +187,34 @@ fn problems(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Vec<Problem> {
         if log.out_of_space {
             problems.push(disk_full(log));
         }
-        problems.extend(critical_finding(log).map(critical));
+        let stated = critical(log);
+        // A cause the log states replaces any guess about why it stopped.
+        let cause_stated = stated.is_some();
+        problems.extend(stated);
         if log.completion == Completion::StoppedEarly {
+            let mut clause =
+                "the log is incomplete: it stops before the collection finished".to_string();
             let mut action = "Get the complete `.log` from the endpoint.".to_string();
-            // A full disk already gives the command.
-            if !log.out_of_space {
-                action += &format!(" If it still stops early: {}", re_collect_elsewhere(log));
+            if !cause_stated {
+                clause += &format!(", likely because of {STOPPED_CAUSES}");
+                // A full disk already gives the command.
+                if !log.out_of_space {
+                    action += &format!(
+                        " If the complete log also stops before the end: {}",
+                        re_collect_elsewhere(log)
+                    );
+                }
             }
             problems.push(Problem {
-                clause: format!(
-                    "the log is incomplete: it stops before the collection finished, likely because of {STOPPED_CAUSES}"
-                ),
-                action,
+                clause,
+                actions: vec![action],
             });
         }
     }
     if zip.is_some_and(|zip| zip.findings.iter().any(|f| f.code == "missing-member")) {
         problems.push(Problem {
             clause: "files that every collection should have are missing".to_string(),
-            action: "Check that this is the whole collection. If `log.json` or `uploads.json` is missing and you need it, re-collect.".to_string(),
+            actions: vec!["Check that this is the whole collection. If `log.json` or `uploads.json` is missing and you need it, re-collect.".to_string()],
         });
     }
     if let Some((zip, log)) = zip.zip(log)
@@ -199,10 +222,10 @@ fn problems(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Vec<Problem> {
     {
         problems.push(Problem {
             clause: "its hash differs from the log's: the log is likely from another run, or the zip changed after collection".to_string(),
-            action: format!(
+            actions: vec![format!(
                 "Confirm that the zip and log are from the same run. {}",
                 compare_hashes()
-            ),
+            )],
         });
     }
     problems.extend(log.and_then(gaps));
@@ -212,37 +235,44 @@ fn problems(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Vec<Problem> {
 fn disk_full(log: &LogReport) -> Problem {
     Problem {
         clause: "the log says disk full: the collection ran out of space".to_string(),
-        action: re_collect_elsewhere(log),
+        actions: vec![re_collect_elsewhere(log)],
     }
 }
 
-/// The critical finding to report besides a full disk. A memory limit comes
+/// What the log states went wrong, besides a full disk. A memory limit comes
 /// first because it has the more useful advice.
-fn critical_finding(log: &LogReport) -> Option<&Finding> {
-    let mut critical = log
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Critical && f.code != "out-of-space");
-    let first = critical.next()?;
-    Some(critical.find(|f| f.code == "memory-limit").unwrap_or(first))
-}
-
-fn critical(finding: &Finding) -> Problem {
-    let (clause, action) = if finding.code == "memory-limit" {
-        (
-            "the log says the memory limit was reached".to_string(),
-            "Close other work on the endpoint, or use a machine with more free memory, then re-collect.",
-        )
-    } else {
-        (
-            format!("the log reports a critical problem: {}", finding.title),
-            "Re-collect, then run this check on the new capture.",
-        )
-    };
-    Problem {
-        clause,
-        action: action.to_string(),
+fn critical(log: &LogReport) -> Option<Problem> {
+    let mut memory = false;
+    let mut other = None;
+    for finding in &log.findings {
+        if finding.severity != Severity::Critical || finding.code == "out-of-space" {
+            continue;
+        }
+        if finding.code == "memory-limit" {
+            memory = true;
+        } else {
+            other.get_or_insert(&finding.title);
+        }
     }
+
+    let mut clauses = Vec::new();
+    let mut actions = Vec::new();
+    if memory {
+        clauses.push("the log says the memory limit was reached".to_string());
+        actions.push("Close other programs on the endpoint to free memory, then re-collect. If it fails again, collect fewer artifacts at a time.".to_string());
+    }
+    if let Some(title) = other {
+        clauses.push(format!("the log reports a critical problem: {title}"));
+        actions.push(if memory {
+            "After re-collecting, run this check on the new capture.".to_string()
+        } else {
+            "Re-collect, then run this check on the new capture.".to_string()
+        });
+    }
+    (!clauses.is_empty()).then(|| Problem {
+        clause: clauses.join(", and "),
+        actions,
+    })
 }
 
 fn gaps(log: &LogReport) -> Option<Problem> {
@@ -251,8 +281,9 @@ fn gaps(log: &LogReport) -> Option<Problem> {
         .any(|f| GAP_CODES.contains(&f.code))
         .then(|| Problem {
             clause: "the log shows gaps in what was collected".to_string(),
-            action: "Review the listed files or errors, and re-collect only what matters."
-                .to_string(),
+            actions: vec![
+                "Review the listed files or errors, and re-collect only what matters.".to_string(),
+            ],
         })
 }
 
@@ -260,6 +291,11 @@ fn gaps(log: &LogReport) -> Option<Problem> {
 fn hashes_match(zip: &ZipReport, log: &LogReport) -> Option<bool> {
     let (actual, logged) = (zip.sha256.as_ref()?, log.container_hash.as_ref()?);
     Some(actual.eq_ignore_ascii_case(logged))
+}
+
+/// Whether the log has a hash that a quick check left uncompared.
+fn hash_skipped(zip: &ZipReport, log: &LogReport) -> bool {
+    zip.sha256.is_none() && log.container_hash.is_some()
 }
 
 fn compare_hashes() -> &'static str {
@@ -279,7 +315,10 @@ fn re_collect_elsewhere(log: &LogReport) -> String {
 }
 
 fn actions(problems: Vec<Problem>) -> Vec<String> {
-    problems.into_iter().map(|problem| problem.action).collect()
+    problems
+        .into_iter()
+        .flat_map(|problem| problem.actions)
+        .collect()
 }
 
 fn warn(conclusion: String, actions: Vec<String>) -> Diagnosis {
