@@ -1,8 +1,31 @@
 //! Read-only access to a file, or to a range of bytes inside one.
 
+use std::error::Error;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// The file ended before the range that was being read.
+#[derive(Debug)]
+struct FileBecameShorter;
+
+impl fmt::Display for FileBecameShorter {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("the file became shorter while it was being read")
+    }
+}
+
+impl Error for FileBecameShorter {}
+
+/// Whether reading the file failed, as opposed to a decoder rejecting what was
+/// read.
+pub(crate) fn is_read_failure(error: &io::Error) -> bool {
+    error.raw_os_error().is_some()
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<FileBecameShorter>())
+}
 
 /// A range of bytes in a file. A zip stored uncompressed inside another zip is
 /// a range of the outer file, so it can be checked without extracting it.
@@ -72,7 +95,7 @@ impl Read for SourceReader {
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "the file became shorter while it was being read",
+                FileBecameShorter,
             ));
         }
         self.position += read as u64;

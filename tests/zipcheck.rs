@@ -109,6 +109,10 @@ fn truncated() {
     assert_eq!(report.state, ZipState::Damaged);
     assert_eq!(only(&report).code, "truncated");
     assert_eq!(only(&report).severity, Severity::Critical);
+    assert_eq!(
+        only(&report).title,
+        "The end of the zip is missing or damaged"
+    );
     assert_eq!(report.sha256, sha256(cut));
 }
 
@@ -167,15 +171,19 @@ fn damaged_deflate_data() {
     assert_eq!(only(&report).code, "bad-entry");
 }
 
-/// Hostile bytes anywhere give a report, and never pass for good contents.
+/// Hostile bytes anywhere give a report, and never pass for good contents or names.
 #[test]
-fn any_changed_byte_is_survived_and_changed_data_is_found() {
+fn any_changed_byte_is_survived_and_changed_data_or_name_is_found() {
     let zip = stored_zip(CAPTURE);
-    let data: Vec<_> = CAPTURE
+    // Each name appears in the local header and in the directory.
+    let covered: Vec<_> = CAPTURE
         .iter()
-        .map(|(_, data)| {
+        .flat_map(|(name, data)| {
+            let names = positions(&zip, name.as_bytes());
+            assert_eq!(names.len(), 2);
+            let names = names.into_iter().map(|at| at..at + name.len());
             let at = positions(&zip, data)[0];
-            at..at + data.len()
+            names.chain(std::iter::once(at..at + data.len()))
         })
         .collect();
     for at in 0..zip.len() {
@@ -183,7 +191,7 @@ fn any_changed_byte_is_survived_and_changed_data_is_found() {
             let mut changed = zip.clone();
             changed[at] = value;
             let report = full(&changed);
-            if changed != zip && data.iter().any(|range| range.contains(&at)) {
+            if changed != zip && covered.iter().any(|range| range.contains(&at)) {
                 assert_eq!(report.state, ZipState::Damaged, "byte {at}");
             }
         }
@@ -216,6 +224,99 @@ fn wrong_uncompressed_size() {
     let report = full(&zip);
     assert_eq!(report.state, ZipState::Damaged);
     assert_eq!(only(&report).code, "bad-entry");
+}
+
+#[test]
+fn name_that_differs_from_the_local_header() {
+    let mut entries = CAPTURE.to_vec();
+    entries.push(("uploads/evil.exe", b"MZ"));
+    let zip = stored_zip(&entries);
+    for name in ["uploads/evil.exe", "collection_context.json"] {
+        for at in positions(&zip, name.as_bytes()) {
+            let mut changed = zip.clone();
+            changed[at + 8] ^= 1;
+            let report = full(&changed);
+            assert_eq!(report.state, ZipState::Damaged, "{name} at {at}");
+            assert_eq!(report.findings[0].code, "bad-entry");
+            assert_eq!(report.findings[0].count, 1);
+        }
+    }
+}
+
+#[test]
+fn method_that_differs_from_the_local_header() {
+    let mut zip = stored_zip(&[("a.txt", b"hello")]);
+    let local = positions(&zip, LOCAL_HEADER)[0];
+    zip[local + 8] = 8;
+    let report = full(&zip);
+    assert_eq!(report.state, ZipState::Damaged);
+    assert_eq!(only(&report).code, "bad-entry");
+}
+
+/// A zip with one compressed entry, and `extra` after its compressed data.
+/// The data has no long repeats, so it reads the same as Deflate and Deflate64.
+fn compressed_zip(method: u8, extra: &[u8]) -> Vec<u8> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut zip = zip_with(&[("a.txt", b"some words, some more words")], options);
+    let directory = positions(&zip, DIRECTORY_HEADER)[0];
+    zip.splice(directory..directory, extra.iter().copied());
+
+    let directory = directory + extra.len();
+    zip[8] = method;
+    zip[directory + 10] = method;
+    zip[directory + 20] += extra.len() as u8; // compressed size
+    let end = positions(&zip, END_RECORD)[0];
+    zip[end + 16] += extra.len() as u8; // directory offset
+    zip
+}
+
+#[test]
+fn compressed_data_must_use_its_whole_size() {
+    for method in [8, 9] {
+        let report = full(&compressed_zip(method, b""));
+        assert_eq!(report.state, ZipState::Intact, "method {method}");
+        for extra in [b"x".as_slice(), &[b'x'; 20]] {
+            let report = full(&compressed_zip(method, extra));
+            assert_eq!(report.state, ZipState::Damaged, "method {method}");
+            assert_eq!(only(&report).code, "bad-entry");
+        }
+    }
+}
+
+/// A zip whose only directory entry keeps its sizes and offset in a Zip64 field.
+fn zip64_entry(sizes_and_offset: [u64; 3]) -> Vec<u8> {
+    let mut zip = stored_zip(&[("a.txt", b"hello")]);
+    let directory = positions(&zip, DIRECTORY_HEADER)[0];
+    zip[directory + 20..directory + 28].fill(0xff);
+    zip[directory + 42..directory + 46].fill(0xff);
+    zip[directory + 30] = 28;
+    let mut field = vec![1, 0, 24, 0];
+    field.extend(
+        sizes_and_offset
+            .iter()
+            .flat_map(|value| value.to_le_bytes()),
+    );
+    let end = positions(&zip, END_RECORD)[0];
+    zip[end + 12] += 28; // directory size
+    zip.splice(end..end, field);
+    zip
+}
+
+#[test]
+fn zip64_entry_sizes_and_offset() {
+    let report = full(&zip64_entry([5, 5, 0]));
+    assert_eq!(report.state, ZipState::Intact, "{:?}", report.findings);
+    for wrong in [
+        [6, 5, 0],
+        [5, 6, 0],
+        [5, 5, 1],
+        [u64::MAX, u64::MAX, 0],
+        [5, 5, u64::MAX],
+    ] {
+        let report = full(&zip64_entry(wrong));
+        assert_eq!(report.state, ZipState::Damaged, "{wrong:?}");
+        assert_eq!(only(&report).code, "bad-entry");
+    }
 }
 
 #[test]
@@ -286,16 +387,38 @@ fn zip64() {
     }
 }
 
+/// Three entries, the first and last with the same name.
+fn zip_with_duplicates() -> Vec<u8> {
+    let mut zip = stored_zip(&[("a1", b"first"), ("b", b"other"), ("a2", b"second")]);
+    replace(&mut zip, b"a2", b"a1");
+    zip
+}
+
 #[test]
 fn duplicate_names() {
-    let mut zip = stored_zip(&[("a1", b"one"), ("a2", b"two")]);
-    replace(&mut zip, b"a2", b"a1");
-    let report = full(&zip);
-    assert_eq!(report.state, ZipState::Partial);
-    assert_eq!(only(&report).code, "duplicate-names");
-    assert_eq!(only(&report).severity, Severity::Warning);
-    assert_eq!(only(&report).count, 1);
-    assert_eq!(report.entries, 2);
+    let report = full(&zip_with_duplicates());
+    assert_eq!(report.state, ZipState::Intact);
+    let finding = only(&report);
+    assert_eq!(finding.code, "duplicate-names");
+    assert_eq!(finding.severity, Severity::Info);
+    assert_eq!(finding.count, 1);
+    assert_eq!(finding.example.as_deref(), Some("a1"));
+    assert!(finding.title.contains("overwrite"));
+    assert_eq!(report.entries, 3);
+}
+
+#[test]
+fn damage_in_either_duplicate_is_found() {
+    for data in [b"first".as_slice(), b"second"] {
+        let mut zip = zip_with_duplicates();
+        let at = positions(&zip, data)[0];
+        zip[at] ^= 1;
+        let report = full(&zip);
+        assert_eq!(report.state, ZipState::Damaged);
+        assert_eq!(codes(&report), ["bad-entry", "duplicate-names"]);
+        assert_eq!(report.findings[0].count, 1);
+        assert_eq!(report.findings[0].example.as_deref(), Some("a1"));
+    }
 }
 
 #[test]
@@ -325,7 +448,7 @@ fn encrypted_entry_without_its_data_is_damaged() {
     zip[header + 22] = 0x7f; // compressed size
     let report = full(&zip);
     assert_eq!(report.state, ZipState::Damaged);
-    assert_eq!(only(&report).code, "bad-entry");
+    assert_eq!(codes(&report), ["bad-entry", "encrypted"]);
 }
 
 #[test]
@@ -344,13 +467,13 @@ fn unsupported_method() {
 
 #[test]
 fn damage_outranks_partial() {
-    let mut zip = stored_zip(&[("a1", b"one"), ("a2", b"two"), ("b", b"damage")]);
-    replace(&mut zip, b"a2", b"a1");
+    let mut zip = stored_zip(&[("a", b"one"), ("b", b"damage")]);
     replace(&mut zip, b"damage", b"DAMAGE");
+    let directory = positions(&zip, DIRECTORY_HEADER)[0];
+    zip[directory + 8] |= 1; // encrypted
     let report = full(&zip);
     assert_eq!(report.state, ZipState::Damaged);
-    assert!(codes(&report).contains(&"bad-entry"));
-    assert!(codes(&report).contains(&"duplicate-names"));
+    assert_eq!(codes(&report), ["bad-entry", "encrypted"]);
 }
 
 #[test]

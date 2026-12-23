@@ -1,33 +1,40 @@
 //! Checks that a zip is whole: its directory, and every entry's data.
+//!
+//! The directory is read here rather than by a zip crate because crates index
+//! entries by name. Real captures repeat names, and every copy must be checked.
 
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::collections::HashSet;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::panic::resume_unwind;
 use std::thread;
 
+use deflate64::Deflate64Decoder;
+use flate2::bufread::DeflateDecoder;
 use sha2::{Digest, Sha256};
-use zip::read::{ArchiveOffset, Config};
-use zip::result::ZipError;
-use zip::{CompressionMethod, ZipArchive};
 
 use crate::log::parse::clean;
 use crate::model::{Finding, Severity, ZipReport, ZipState};
-use crate::source::{Source, SourceReader};
+use crate::source::{Source, is_read_failure};
 
-/// Bytes read at a time when hashing and when checking entries.
+/// Bytes read at a time when hashing, and decoded at a time from entries.
 const READ_SIZE: usize = 1 << 20;
-/// Small, because every jump to another entry discards what is buffered.
-const HEADER_BUFFER: usize = 32 << 10;
+/// Buffer for the directory and for compressed data.
+const SMALL_BUFFER: usize = 64 << 10;
 
 const END_RECORD: usize = 22;
 const MAX_COMMENT: usize = u16::MAX as usize;
 const ZIP64_LOCATOR: usize = 20;
 const ZIP64_RECORD: usize = 56;
 const DIRECTORY_HEADER: usize = 46;
+const LOCAL_HEADER: usize = 30;
+
+const STORED: u16 = 0;
+const DEFLATE: u16 = 8;
+const DEFLATE64: u16 = 9;
+const ENCRYPTED_FLAG: u16 = 1;
 
 /// Members every collection has, whatever the Velociraptor version.
 const EXPECTED_MEMBERS: [&str; 2] = ["log.json", "uploads.json"];
-
-type Archive = ZipArchive<BufReader<SourceReader>>;
 
 /// Checks the zip in `src`. A damaged zip is a normal result; `Err` means the
 /// file could not be read.
@@ -36,45 +43,43 @@ type Archive = ZipArchive<BufReader<SourceReader>>;
 /// result is at best `Partial`. `progress` receives the number of bytes hashed
 /// since its last call.
 pub fn check(src: &Source, quick: bool, progress: &(dyn Fn(u64) + Sync)) -> io::Result<ZipReport> {
-    let mut report = ZipReport {
-        state: ZipState::Damaged,
-        sha256: None,
-        size: src.len,
-        entries: 0,
-        is_capture: false,
-        findings: Vec::new(),
-    };
-
-    let mut archive = open_archive(src, &mut report)?;
+    let mut findings = Vec::new();
+    let directory = open_directory(src, &mut findings)?;
+    let mut sha256 = None;
     if quick {
-        if let Some(archive) = &mut archive {
-            check_entries(archive, true, &mut report.findings)?;
+        if let Some(directory) = &directory {
+            find_unverifiable(directory, &mut findings);
         }
-        report.findings.push(Finding {
-            severity: Severity::Warning,
-            code: "quick",
-            title: "Quick check: file contents were not verified".to_string(),
-            count: 1,
-            example: None,
-        });
+        findings.push(finding(
+            Severity::Warning,
+            "quick",
+            "Quick check: file contents were not verified",
+        ));
     } else {
-        let hash = thread::scope(|scope| {
+        sha256 = Some(thread::scope(|scope| {
             let hash = scope.spawn(|| hash(src, progress));
-            let entries = match &mut archive {
-                Some(archive) => check_entries(archive, false, &mut report.findings),
+            let checked = match &directory {
+                Some(directory) => src
+                    .open()
+                    .and_then(|mut reader| check_entries(&mut reader, directory, &mut findings)),
                 None => Ok(()),
             };
             let hash = hash.join().unwrap_or_else(|panic| resume_unwind(panic))?;
-            entries.map(|()| hash)
-        })?;
-        report.sha256 = Some(hash);
+            checked.map(|()| hash)
+        })?);
     }
-    if let Some(archive) = &archive {
-        check_names(archive, &mut report);
-    }
+    let is_capture = directory
+        .as_ref()
+        .is_some_and(|directory| check_names(&directory.entries, &mut findings));
 
-    report.state = state(&report.findings);
-    Ok(report)
+    Ok(ZipReport {
+        state: state(&findings),
+        sha256,
+        size: src.len,
+        entries: directory.map_or(0, |directory| directory.entries.len() as u64),
+        is_capture,
+        findings,
+    })
 }
 
 /// The worst state any finding calls for.
@@ -82,10 +87,20 @@ fn state(findings: &[Finding]) -> ZipState {
     let has = |test: fn(&Finding) -> bool| findings.iter().any(test);
     if has(|f| f.severity == Severity::Critical) {
         ZipState::Damaged
-    } else if has(|f| f.code != "missing-member") {
+    } else if has(|f| f.severity == Severity::Warning && f.code != "missing-member") {
         ZipState::Partial
     } else {
         ZipState::Intact
+    }
+}
+
+fn finding(severity: Severity, code: &'static str, title: &str) -> Finding {
+    Finding {
+        severity,
+        code,
+        title: title.to_string(),
+        count: 1,
+        example: None,
     }
 }
 
@@ -105,62 +120,60 @@ fn hash(src: &Source, progress: &(dyn Fn(u64) + Sync)) -> io::Result<String> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Where the end record says the directory is.
-struct Directory {
-    start: u64,
-    size: u64,
+/// What the end record says about the directory.
+struct EndRecord {
+    directory_start: u64,
+    directory_size: u64,
     entries: u64,
+    /// Whether its fields agree with each other and describe a single file.
+    consistent: bool,
 }
 
-/// Opens the archive and records how many entries it has. Gives `None`, with a
-/// finding, when the directory is missing or damaged.
-fn open_archive(src: &Source, report: &mut ZipReport) -> io::Result<Option<Archive>> {
-    let mut damaged = |code, title: &str| {
-        report.findings.push(Finding {
-            severity: Severity::Critical,
-            code,
-            title: title.to_string(),
-            count: 1,
-            example: None,
-        });
-        Ok(None)
-    };
-    const BAD_DIRECTORY: &str = "The zip directory is damaged";
+struct Directory {
+    /// Where the directory starts, and so where all entry data must have ended.
+    start: u64,
+    entries: Vec<Entry>,
+}
 
-    let mut reader = BufReader::with_capacity(HEADER_BUFFER, src.open()?);
-    let Some(directory) = find_directory(&mut reader, src.len)? else {
-        return damaged("truncated", "The zip is cut short: its end is missing");
+/// An entry as the directory describes it.
+struct Entry {
+    name: Box<[u8]>,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    compressed_size: u64,
+    size: u64,
+    /// Where its local header starts.
+    offset: u64,
+}
+
+/// Reads the directory. Gives `None`, with a finding, when it is missing or
+/// damaged.
+fn open_directory(src: &Source, findings: &mut Vec<Finding>) -> io::Result<Option<Directory>> {
+    let mut reader = BufReader::with_capacity(SMALL_BUFFER, src.open()?);
+    let Some(end) = find_end_record(&mut reader, src.len)? else {
+        findings.push(finding(
+            Severity::Critical,
+            "truncated",
+            "The end of the zip is missing or damaged",
+        ));
+        return Ok(None);
     };
-    if !directory_is_whole(&mut reader, &directory)? {
-        return damaged("bad-directory", BAD_DIRECTORY);
+    let directory = read_directory(&mut reader, &end)?;
+    if directory.is_none() {
+        findings.push(finding(
+            Severity::Critical,
+            "bad-directory",
+            "The zip directory is damaged",
+        ));
     }
-
-    // The end record was found above, so the crate must not guess an offset.
-    let config = Config {
-        archive_offset: ArchiveOffset::Known(0),
-    };
-    let archive = match ZipArchive::with_config(config, reader) {
-        // Anything else means the crate chose another end record.
-        Ok(archive)
-            if archive.central_directory_start() == directory.start
-                && archive.len() as u64 <= directory.entries =>
-        {
-            archive
-        }
-        Ok(_) => return damaged("bad-directory", BAD_DIRECTORY),
-        Err(e) => {
-            reject_device_error(e)?;
-            return damaged("bad-directory", BAD_DIRECTORY);
-        }
-    };
-    report.entries = directory.entries;
-    Ok(Some(archive))
+    Ok(directory)
 }
 
-/// Finds the directory through the end record. Only a record that ends exactly
-/// at the end of the file, and whose directory ends exactly at the record,
-/// counts: the end record of a zip stored inside a cut-off zip does not.
-fn find_directory(reader: &mut (impl Read + Seek), len: u64) -> io::Result<Option<Directory>> {
+/// Finds the end record. Only one that ends exactly at the end of the file, and
+/// whose directory ends exactly at the record, counts: the end record of a zip
+/// stored inside a cut-off zip does not.
+fn find_end_record(reader: &mut (impl Read + Seek), len: u64) -> io::Result<Option<EndRecord>> {
     let tail_len = len.min((END_RECORD + MAX_COMMENT) as u64);
     let tail_start = len - tail_len;
     let mut tail = vec![0; tail_len as usize];
@@ -173,19 +186,29 @@ fn find_directory(reader: &mut (impl Read + Seek), len: u64) -> io::Result<Optio
             continue;
         }
         let record_start = tail_start + at as u64;
-        let (directory, directory_end) = match find_zip64_directory(reader, record_start)? {
-            Some(found) => found,
+        let (disk, directory_disk) = (u16_at(record, 4), u16_at(record, 6));
+        let (disk_entries, entries) = (u16_at(record, 8), u16_at(record, 10));
+        let (size, start) = (u32_at(record, 12), u32_at(record, 16));
+        let (end, directory_end) = match find_zip64_record(reader, record_start)? {
+            Some((mut end, zip64_start)) => {
+                // The old fields hold their maximum, or the same value.
+                end.consistent &= (entries == u16::MAX || u64::from(entries) == end.entries)
+                    && (size == u32::MAX || u64::from(size) == end.directory_size)
+                    && (start == u32::MAX || u64::from(start) == end.directory_start);
+                (end, zip64_start)
+            }
             None => (
-                Directory {
-                    start: u32_at(record, 16).into(),
-                    size: u32_at(record, 12).into(),
-                    entries: u16_at(record, 10).into(),
+                EndRecord {
+                    directory_start: start.into(),
+                    directory_size: size.into(),
+                    entries: entries.into(),
+                    consistent: disk == 0 && directory_disk == 0 && disk_entries == entries,
                 },
                 record_start,
             ),
         };
-        if directory.start.checked_add(directory.size) == Some(directory_end) {
-            return Ok(Some(directory));
+        if end.directory_start.checked_add(end.directory_size) == Some(directory_end) {
+            return Ok(Some(end));
         }
     }
     Ok(None)
@@ -193,10 +216,10 @@ fn find_directory(reader: &mut (impl Read + Seek), len: u64) -> io::Result<Optio
 
 /// Reads the Zip64 end record that belongs to the end record at `end_record`,
 /// if there is one. Also gives its position, where the directory must end.
-fn find_zip64_directory(
+fn find_zip64_record(
     reader: &mut (impl Read + Seek),
     end_record: u64,
-) -> io::Result<Option<(Directory, u64)>> {
+) -> io::Result<Option<(EndRecord, u64)>> {
     let Some(locator_start) = end_record.checked_sub(ZIP64_LOCATOR as u64) else {
         return Ok(None);
     };
@@ -204,62 +227,112 @@ fn find_zip64_directory(
     reader.seek(SeekFrom::Start(locator_start))?;
     reader.read_exact(&mut locator)?;
     let record_start = u64_at(&locator, 8);
-    // The record may carry extra data, but none is known to, so a long one is
-    // not worth loading.
-    let fits = locator_start
-        .checked_sub(record_start)
-        .filter(|size| (ZIP64_RECORD as u64..=READ_SIZE as u64).contains(size));
-    let (true, Some(record_size)) = (locator.starts_with(b"PK\x06\x07"), fits) else {
+    let record_size = locator_start.checked_sub(record_start);
+    if !locator.starts_with(b"PK\x06\x07")
+        || record_size.is_none_or(|size| size < ZIP64_RECORD as u64)
+    {
         return Ok(None);
-    };
+    }
 
     let mut record = [0; ZIP64_RECORD];
     reader.seek(SeekFrom::Start(record_start))?;
     reader.read_exact(&mut record)?;
     // The size field does not count itself or the signature.
-    if !record.starts_with(b"PK\x06\x06") || u64_at(&record, 4) != record_size - 12 {
+    if !record.starts_with(b"PK\x06\x06") || u64_at(&record, 4).checked_add(12) != record_size {
         return Ok(None);
     }
-    let directory = Directory {
-        start: u64_at(&record, 48),
-        size: u64_at(&record, 40),
-        entries: u64_at(&record, 32),
+    let entries = u64_at(&record, 32);
+    let end = EndRecord {
+        directory_start: u64_at(&record, 48),
+        directory_size: u64_at(&record, 40),
+        entries,
+        consistent: u32_at(&record, 16) == 0
+            && u32_at(&record, 20) == 0
+            && u64_at(&record, 24) == entries,
     };
-    Ok(Some((directory, record_start)))
+    Ok(Some((end, record_start)))
 }
 
-/// Whether the directory holds exactly the entries it should, with nothing
-/// left over. The crate stops at the declared count and ignores the rest.
-fn directory_is_whole(
-    reader: &mut BufReader<SourceReader>,
-    directory: &Directory,
-) -> io::Result<bool> {
-    if directory.entries == 0 && directory.start > 0 {
-        return Ok(false); // There is data, but no entry for it.
+/// Reads every entry of the directory. Gives `None` unless it holds exactly the
+/// declared entries, with nothing left over.
+fn read_directory<R: Read + Seek>(
+    reader: &mut BufReader<R>,
+    end: &EndRecord,
+) -> io::Result<Option<Directory>> {
+    // With no entries there must be no data either.
+    if !end.consistent || (end.entries == 0 && end.directory_start > 0) {
+        return Ok(None);
     }
-    reader.seek(SeekFrom::Start(directory.start))?;
-    let mut left = directory.size;
-    let mut entries = 0;
+    reader.seek(SeekFrom::Start(end.directory_start))?;
+    let mut entries = Vec::new();
+    let mut left = end.directory_size;
     while left > 0 {
-        if left < DIRECTORY_HEADER as u64 {
-            return Ok(false);
-        }
+        let Some(after_header) = left.checked_sub(DIRECTORY_HEADER as u64) else {
+            return Ok(None);
+        };
         let mut header = [0; DIRECTORY_HEADER];
         reader.read_exact(&mut header)?;
-        left -= DIRECTORY_HEADER as u64;
-        // Name, extra field and comment.
-        let variable: i64 = [28, 30, 32]
-            .map(|at| i64::from(u16_at(&header, at)))
-            .iter()
-            .sum();
-        if !header.starts_with(b"PK\x01\x02") || variable as u64 > left {
-            return Ok(false);
-        }
-        reader.seek_relative(variable)?;
-        left -= variable as u64;
-        entries += 1;
+        let [name_len, extra_len, comment_len] = [28, 30, 32].map(|at| u16_at(&header, at));
+        let variable = u64::from(name_len) + u64::from(extra_len) + u64::from(comment_len);
+        let (true, Some(after_entry)) = (
+            header.starts_with(b"PK\x01\x02"),
+            after_header.checked_sub(variable),
+        ) else {
+            return Ok(None);
+        };
+        let mut name = vec![0; name_len.into()];
+        reader.read_exact(&mut name)?;
+        let mut extra = vec![0; extra_len.into()];
+        reader.read_exact(&mut extra)?;
+        reader.seek_relative(comment_len.into())?;
+
+        let mut entry = Entry {
+            name: name.into(),
+            flags: u16_at(&header, 8),
+            method: u16_at(&header, 10),
+            crc: u32_at(&header, 16),
+            compressed_size: u32_at(&header, 20).into(),
+            size: u32_at(&header, 24).into(),
+            offset: u32_at(&header, 42).into(),
+        };
+        apply_zip64_field(&mut entry, &extra);
+        entries.push(entry);
+        left = after_entry;
     }
-    Ok(entries == directory.entries)
+    Ok((entries.len() as u64 == end.entries).then_some(Directory {
+        start: end.directory_start,
+        entries,
+    }))
+}
+
+/// Replaces the sizes and offset that are at their maximum with those in the
+/// Zip64 extra field, which holds only the replaced ones. A value that is
+/// missing there stays at its maximum, and the entry check then judges it.
+fn apply_zip64_field(entry: &mut Entry, mut extra: &[u8]) {
+    while extra.len() >= 4 {
+        let (id, len) = (u16_at(extra, 0), usize::from(u16_at(extra, 2)));
+        let Some((field, rest)) = extra[4..].split_at_checked(len) else {
+            return;
+        };
+        if id == 1 {
+            let mut values = field
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|value| u64::from_le_bytes(*value));
+            for target in [
+                &mut entry.size,
+                &mut entry.compressed_size,
+                &mut entry.offset,
+            ] {
+                if *target == u64::from(u32::MAX) {
+                    *target = values.next().unwrap_or(*target);
+                }
+            }
+            return;
+        }
+        extra = rest;
+    }
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -272,15 +345,6 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from(u32_at(bytes, at)) | u64::from(u32_at(bytes, at + 4)) << 32
-}
-
-/// Passes on an error from the operating system, which says nothing about the
-/// zip. Any other error from the crate means the zip is at fault.
-fn reject_device_error(error: ZipError) -> io::Result<()> {
-    match error {
-        ZipError::Io(e) if e.raw_os_error().is_some() => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// Entries that share a problem.
@@ -300,42 +364,26 @@ impl Tally {
     fn report(self, severity: Severity, code: &'static str, title: &str, to: &mut Vec<Finding>) {
         if self.count > 0 {
             to.push(Finding {
-                severity,
-                code,
-                title: title.to_string(),
                 count: self.count,
                 example: self.first,
+                ..finding(severity, code, title)
             });
         }
     }
 }
 
-enum EntryState {
-    Good,
-    Bad,
-    Encrypted,
-    UnsupportedMethod,
-}
-
-/// Checks every entry. With `quick`, looks only at the directory.
-fn check_entries<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    quick: bool,
+/// Checks every entry, and reads all data that can be read.
+fn check_entries(
+    reader: &mut (impl Read + Seek),
+    directory: &Directory,
     findings: &mut Vec<Finding>,
 ) -> io::Result<()> {
     let mut bad = Tally::default();
-    let mut encrypted = Tally::default();
-    let mut unsupported = Tally::default();
-    let mut buffer = vec![0; if quick { 0 } else { READ_SIZE }];
-    for index in 0..archive.len() {
-        let tally = match check_entry(archive, index, quick, &mut buffer)? {
-            EntryState::Good => continue,
-            EntryState::Bad => &mut bad,
-            EntryState::Encrypted => &mut encrypted,
-            EntryState::UnsupportedMethod => &mut unsupported,
-        };
-        let entry = archive.by_index_data(index).map_err(io::Error::from)?;
-        tally.add(entry.name_raw());
+    let mut buffer = vec![0; READ_SIZE];
+    for entry in &directory.entries {
+        if !entry_is_good(reader, entry, directory.start, &mut buffer)? {
+            bad.add(&entry.name);
+        }
     }
     bad.report(
         Severity::Critical,
@@ -343,6 +391,21 @@ fn check_entries<R: Read + Seek>(
         "Damaged files in the zip",
         findings,
     );
+    find_unverifiable(directory, findings);
+    Ok(())
+}
+
+/// Reports the entries whose data cannot be read.
+fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
+    let mut encrypted = Tally::default();
+    let mut unsupported = Tally::default();
+    for entry in &directory.entries {
+        if entry.flags & ENCRYPTED_FLAG != 0 {
+            encrypted.add(&entry.name);
+        } else if !matches!(entry.method, STORED | DEFLATE | DEFLATE64) {
+            unsupported.add(&entry.name);
+        }
+    }
     encrypted.report(
         Severity::Warning,
         "encrypted",
@@ -355,128 +418,184 @@ fn check_entries<R: Read + Seek>(
         "Files with an unsupported compression method could not be verified",
         findings,
     );
-    Ok(())
 }
 
-fn check_entry<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    index: usize,
-    quick: bool,
+/// Whether nothing is wrong with the entry. For data that cannot be read, only
+/// its place in the file is checked; `find_unverifiable` reports those.
+fn entry_is_good(
+    reader: &mut (impl Read + Seek),
+    entry: &Entry,
+    directory_start: u64,
     buffer: &mut [u8],
-) -> io::Result<EntryState> {
-    if !quick && !data_is_in_place(archive, index)? {
-        return Ok(EntryState::Bad);
-    }
-    let entry = archive.by_index_data(index).map_err(io::Error::from)?;
-    // Decided by the flag alone, so that it does not depend on whether the
-    // crate was built with support for decryption.
-    if entry.encrypted() {
-        return Ok(EntryState::Encrypted);
-    }
-    if !matches!(
-        entry.compression(),
-        CompressionMethod::Stored | CompressionMethod::Deflated | CompressionMethod::Deflate64
-    ) {
-        return Ok(EntryState::UnsupportedMethod);
-    }
-    if quick {
-        return Ok(EntryState::Good);
-    }
-
-    let mut file = match archive.by_index(index) {
-        Ok(file) => file,
-        Err(e) => {
-            reject_device_error(e)?;
-            return Ok(EntryState::Bad);
-        }
+) -> io::Result<bool> {
+    let Some(data_start) = find_data(reader, entry, directory_start)? else {
+        return Ok(false);
     };
-    let mut total = 0;
+    if entry.flags & ENCRYPTED_FLAG != 0 {
+        return Ok(true);
+    }
+    match entry.method {
+        STORED => contents_match(&mut reader.take(entry.compressed_size), entry, buffer),
+        DEFLATE => {
+            let data = reader.take(entry.compressed_size);
+            let mut decoder = DeflateDecoder::new(BufReader::with_capacity(SMALL_BUFFER, data));
+            Ok(contents_match(&mut decoder, entry, buffer)?
+                && decoder.into_inner().fill_buf()?.is_empty())
+        }
+        DEFLATE64 => {
+            // This decoder reads ahead, so a stray last byte would look used.
+            // Kept apart, it is only taken when the data really needs it.
+            let Some(before_last) = entry.compressed_size.checked_sub(1) else {
+                return Ok(false);
+            };
+            let mut last = [0];
+            reader.seek(SeekFrom::Start(data_start + before_last))?;
+            reader.read_exact(&mut last)?;
+            reader.seek(SeekFrom::Start(data_start))?;
+            let data = BufReader::with_capacity(SMALL_BUFFER, reader.take(before_last));
+            let mut decoder = Deflate64Decoder::with_buffer(data.chain(&last[..]));
+            Ok(contents_match(&mut decoder, entry, buffer)?
+                && decoder.into_inner().fill_buf()?.is_empty())
+        }
+        _ => Ok(true),
+    }
+}
+
+/// Goes to the start of the entry's data, and returns it. Gives `None` when the
+/// local header does not belong to the entry, or when the data would run into
+/// the directory.
+///
+/// Sizes and CRC are not compared: Velociraptor leaves them zero in the local
+/// header.
+fn find_data(
+    reader: &mut (impl Read + Seek),
+    entry: &Entry,
+    directory_start: u64,
+) -> io::Result<Option<u64>> {
+    let name_start = entry.offset.checked_add(LOCAL_HEADER as u64);
+    let Some(name_start) = name_start.filter(|&at| at <= directory_start) else {
+        return Ok(None);
+    };
+    let mut header = [0; LOCAL_HEADER];
+    reader.seek(SeekFrom::Start(entry.offset))?;
+    reader.read_exact(&mut header)?;
+    let (name_len, extra_len) = (u16_at(&header, 26), u16_at(&header, 28));
+    let data_start = name_start + u64::from(name_len) + u64::from(extra_len);
+    let data_end = data_start.checked_add(entry.compressed_size);
+    if !header.starts_with(b"PK\x03\x04")
+        || u16_at(&header, 8) != entry.method
+        || usize::from(name_len) != entry.name.len()
+        || data_end.is_none_or(|end| end > directory_start)
+    {
+        return Ok(None);
+    }
+    let mut name = vec![0; name_len.into()];
+    reader.read_exact(&mut name)?;
+    if *name != *entry.name {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(data_start))?;
+    Ok(Some(data_start))
+}
+
+/// Reads `contents` to the end, and compares its size and CRC to the entry's.
+fn contents_match(contents: &mut impl Read, entry: &Entry, buffer: &mut [u8]) -> io::Result<bool> {
+    let mut crc = crc32fast::Hasher::new();
+    let mut size = 0;
     loop {
-        // The crate checks the CRC when it reaches the end.
-        match file.read(buffer) {
+        match contents.read(buffer) {
             Ok(0) => break,
-            Ok(read) => total += read as u64,
-            Err(e) => {
-                reject_device_error(e.into())?;
-                return Ok(EntryState::Bad);
+            Ok(read) => {
+                crc.update(&buffer[..read]);
+                size += read as u64;
             }
+            Err(e) if is_read_failure(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        if size > entry.size {
+            return Ok(false);
         }
     }
-    Ok(if total == file.size() {
-        EntryState::Good
-    } else {
-        EntryState::Bad
-    })
+    Ok(size == entry.size && crc.finalize() == entry.crc)
 }
 
-/// Whether the entry has a local header and its data ends before the directory.
-fn data_is_in_place<R: Read + Seek>(archive: &mut ZipArchive<R>, index: usize) -> io::Result<bool> {
-    let directory_start = archive.central_directory_start();
-    match archive.by_index_raw(index) {
-        Ok(file) => Ok(file
-            .data_start()
-            .and_then(|start| start.checked_add(file.compressed_size()))
-            .is_some_and(|end| end <= directory_start)),
-        Err(e) => reject_device_error(e).map(|()| false),
+/// Reports repeated names, and members a capture should have. Returns whether
+/// this is a capture.
+fn check_names(entries: &[Entry], findings: &mut Vec<Finding>) -> bool {
+    let mut names = HashSet::new();
+    let mut repeated = Tally::default();
+    for entry in entries {
+        if !names.insert(&*entry.name) {
+            repeated.add(&entry.name);
+        }
     }
-}
+    repeated.report(
+        Severity::Info,
+        "duplicate-names",
+        "Repeated file names: extracting may overwrite one copy with another",
+        findings,
+    );
 
-/// Looks for repeated names, and for the members a capture should have.
-fn check_names(archive: &Archive, report: &mut ZipReport) {
-    // The crate keeps only the last entry of each name, so the others were
-    // never read.
-    let hidden = report.entries - archive.len() as u64;
-    if hidden > 0 {
-        report.findings.push(Finding {
-            severity: Severity::Warning,
-            code: "duplicate-names",
-            title: "Files with a repeated name could not be verified".to_string(),
-            count: hidden,
-            example: None,
+    let has = |name: &str| names.contains(name.as_bytes());
+    if !has("collection_context.json") {
+        // An encrypted capture keeps its members inside `data.zip`.
+        return has("metadata.json") && has("data.zip");
+    }
+    let missing: Vec<&str> = EXPECTED_MEMBERS
+        .into_iter()
+        .filter(|name| !has(name))
+        .collect();
+    if !missing.is_empty() {
+        findings.push(Finding {
+            count: missing.len() as u64,
+            example: Some(missing.join(", ")),
+            ..finding(
+                Severity::Warning,
+                "missing-member",
+                "The capture lacks files it should have",
+            )
         });
     }
-
-    let has = |name: &str| archive.index_for_name(name).is_some();
-    if has("collection_context.json") {
-        report.is_capture = true;
-        let missing: Vec<&str> = EXPECTED_MEMBERS
-            .into_iter()
-            .filter(|name| !has(name))
-            .collect();
-        if !missing.is_empty() {
-            report.findings.push(Finding {
-                severity: Severity::Warning,
-                code: "missing-member",
-                title: "The capture lacks files it should have".to_string(),
-                count: missing.len() as u64,
-                example: Some(missing.join(", ")),
-            });
-        }
-    } else if has("metadata.json") && has("data.zip") {
-        report.is_capture = true; // An encrypted capture: its members are inside.
-    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
 
     use super::*;
 
-    /// Fails every read once `broken` is set, as a failing disk does.
+    /// Where the data of the only entry in `one_entry_zip` starts.
+    const DATA_START: u64 = 30 + 5;
+
+    fn one_entry_zip(method: CompressionMethod) -> Vec<u8> {
+        let options = SimpleFileOptions::default().compression_method(method);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("a.txt", options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn directory_of(zip: &[u8]) -> Directory {
+        let mut reader = BufReader::new(Cursor::new(zip));
+        let end = find_end_record(&mut reader, zip.len() as u64)
+            .unwrap()
+            .unwrap();
+        read_directory(&mut reader, &end).unwrap().unwrap()
+    }
+
+    /// Fails every read at or after `bad_from`, as a failing disk does.
     struct FailingDisk {
         data: Cursor<Vec<u8>>,
-        broken: Arc<AtomicBool>,
+        bad_from: u64,
     }
 
     impl Read for FailingDisk {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.broken.load(Ordering::Relaxed) {
+            if self.data.position() >= self.bad_from {
                 return Err(io::Error::from_raw_os_error(5));
             }
             self.data.read(buf)
@@ -492,23 +611,43 @@ mod tests {
     #[test]
     fn device_error_while_reading_entries_is_not_damage() {
         for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
-            let options = SimpleFileOptions::default().compression_method(method);
-            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-            writer.start_file("a.txt", options).unwrap();
-            writer.write_all(b"hello").unwrap();
-            let broken = Arc::new(AtomicBool::new(false));
-            let mut archive = ZipArchive::new(FailingDisk {
-                data: writer.finish().unwrap(),
-                broken: broken.clone(),
-            })
-            .unwrap();
-            let mut findings = Vec::new();
+            let zip = one_entry_zip(method);
+            let mut directory = directory_of(&zip);
+            for bad_from in [0, DATA_START] {
+                let mut disk = FailingDisk {
+                    data: Cursor::new(zip.clone()),
+                    bad_from,
+                };
+                let mut findings = Vec::new();
+                let error = check_entries(&mut disk, &directory, &mut findings).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(5));
+                assert!(findings.is_empty());
+            }
 
-            // Break it once the local header is known, so the data read fails.
-            assert!(data_is_in_place(&mut archive, 0).unwrap());
-            broken.store(true, Ordering::Relaxed);
-            let error = check_entries(&mut archive, false, &mut findings).unwrap_err();
-            assert_eq!(error.raw_os_error(), Some(5));
+            directory.entries[0].method = DEFLATE64;
+            let mut disk = FailingDisk {
+                data: Cursor::new(zip),
+                bad_from: DATA_START,
+            };
+            disk.data.get_mut()[8] = DEFLATE64 as u8;
+            assert!(check_entries(&mut disk, &directory, &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn file_that_became_shorter_is_not_damage() {
+        for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+            let zip = one_entry_zip(method);
+            let directory = directory_of(&zip);
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), &zip).unwrap();
+            let mut reader = Source::file(file.path()).unwrap().open().unwrap();
+
+            // Leaves the local header, and one byte of data.
+            file.as_file().set_len(DATA_START + 1).unwrap();
+            let mut findings = Vec::new();
+            let error = check_entries(&mut reader, &directory, &mut findings).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
             assert!(findings.is_empty());
         }
     }
