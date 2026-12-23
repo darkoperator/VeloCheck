@@ -62,10 +62,9 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
 
         let line = parse::parse_line(text, embedded);
         format = format.or(line.format);
-        if !identified {
+        if detection_lines < DETECTION_LINES {
             detection_lines += 1;
-            // Only `log.json` has epoch times, so they identify an extracted one.
-            identified |= embedded || line.epoch_time || has_marker(text);
+            identified |= embedded || line.from_log_json || has_marker(text);
             if detection_lines == DETECTION_LINES && !(identified && format.is_some()) {
                 return Ok(None);
             }

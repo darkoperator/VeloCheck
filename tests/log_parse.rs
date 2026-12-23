@@ -242,3 +242,28 @@ fn clean_strips_escapes() {
     assert_eq!(cleaned, "Bad");
     assert_eq!(clean("a\tb\x07 <unknown> \u{2066}c"), "a b <unknown> c");
 }
+
+#[test]
+fn early_marker_does_not_extend_the_window() {
+    let shaped = "[INFO] 2026-01-01T00:00:00Z x\n";
+    let log =
+        |banners| "Notes about Velociraptor\n".to_string() + &"banner\n".repeat(banners) + shaped;
+    assert!(run(log(48), false).is_some());
+    assert!(run(log(49), false).is_none());
+}
+
+#[test]
+fn embedded_log_needs_its_shape_within_the_window() {
+    let shaped = r#"{"level":"DEFAULT","message":"x"}"#;
+    let log = |banners| "banner\n".repeat(banners) + shaped;
+    assert!(run(log(49), true).is_some());
+    assert!(run(log(50), true).is_none());
+}
+
+#[test]
+fn epoch_time_does_not_identify_a_msg_keyed_log() {
+    for key in ["client_time", "_ts"] {
+        let log = format!(r#"{{"level":"info","msg":"x","{key}":1767225600}}"#);
+        assert!(run(log, false).is_none(), "{key}");
+    }
+}

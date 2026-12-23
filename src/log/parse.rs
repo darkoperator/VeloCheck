@@ -29,8 +29,9 @@ pub(super) struct Line {
     /// anything unrecognized.
     pub format: Option<LogFormat>,
     pub time: Option<String>,
-    /// The time was given in epoch seconds, as only `log.json` does.
-    pub epoch_time: bool,
+    /// A `message`-keyed record with a time in epoch seconds, which only
+    /// `log.json` writes, so it needs no marker.
+    pub from_log_json: bool,
     pub message: String,
 }
 
@@ -84,14 +85,14 @@ pub(super) fn parse_line(text: &str, embedded: bool) -> Line {
         return Line {
             format: Some(LogFormat::Text),
             time: Some(found[1].to_string()),
-            epoch_time: false,
+            from_log_json: false,
             message: tidy(found.get(2).map_or("", |message| message.as_str())),
         };
     }
     Line {
         format: None,
         time: None,
-        epoch_time: false,
+        from_log_json: false,
         message: tidy(text),
     }
 }
@@ -117,7 +118,7 @@ fn parse_json(text: &str, embedded: bool) -> Option<Line> {
         } else {
             format
         }),
-        epoch_time: epoch.is_some(),
+        from_log_json: format == LogFormat::Embedded && epoch.is_some(),
         time: record
             .get("time")
             .and_then(Value::as_str)
