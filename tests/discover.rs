@@ -1,0 +1,715 @@
+mod common;
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+use velocheck::discover::{CaptureReport, Options, RunReport, run};
+use velocheck::model::{LogFormat, Verdict, ZipState};
+use zip::write::SimpleFileOptions;
+use zip::{AesMode, CompressionMethod, ZipWriter};
+
+use CompressionMethod::{Deflated, Stored};
+use Verdict::{Fail, Pass, Warn};
+use common::{CAPTURE, deflated_zip, stored_zip, truncate, write_file, zip_with};
+
+const NOT_A_CAPTURE: &str = "The zip is intact. It is not a Velociraptor capture.";
+const LOG_JSON: &str = r#"{"client_time":1767225600,"level":"INFO","message":"Starting"}"#;
+
+fn check(inputs: &[&Path]) -> RunReport {
+    check_with(inputs, false)
+}
+
+fn check_with(inputs: &[&Path], quick: bool) -> RunReport {
+    let inputs: Vec<PathBuf> = inputs.iter().map(|path| path.to_path_buf()).collect();
+    run(&inputs, &Options { quick }, &|_| {})
+}
+
+/// The report's only capture, from a run without errors.
+#[track_caller]
+fn only(report: &RunReport) -> &CaptureReport {
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.captures.len(), 1, "{:?}", names(&report.captures));
+    &report.captures[0]
+}
+
+#[track_caller]
+fn only_line(lines: &[String]) -> &str {
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    &lines[0]
+}
+
+fn names(captures: &[CaptureReport]) -> Vec<&str> {
+    captures.iter().map(|c| c.name.as_str()).collect()
+}
+
+/// Each capture's file name and verdict.
+fn verdicts(captures: &[CaptureReport]) -> Vec<(&str, Verdict)> {
+    captures
+        .iter()
+        .map(|c| (c.name.rsplit('/').next().unwrap(), c.diagnosis.verdict))
+        .collect()
+}
+
+#[track_caller]
+fn assert_not_checked(capture: &CaptureReport) {
+    let diagnosis = &capture.diagnosis;
+    assert_eq!(diagnosis.verdict, Warn);
+    assert!(
+        diagnosis.conclusion.contains("not checked"),
+        "{diagnosis:?}"
+    );
+    assert!(diagnosis.conclusion.contains("extract"), "{diagnosis:?}");
+    assert!(diagnosis.actions[0].contains("Extract"), "{diagnosis:?}");
+    assert!(capture.zip.is_none());
+}
+
+/// The log of a finished collection that wrote `zip`.
+fn log_for(zip: &[u8]) -> Vec<u8> {
+    let hash: String = Sha256::digest(zip)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(
+        "[INFO] 2026-01-01T00:00:00Z This is Velociraptor\n\
+         [INFO] 2026-01-01T00:00:01Z Container hash {hash}\n"
+    )
+    .into_bytes()
+}
+
+/// A streamed zip with a compression method for each entry.
+fn bundle(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
+    let mut writer = ZipWriter::new_stream(Vec::new());
+    for (name, data, method) in entries {
+        let options = SimpleFileOptions::default().compression_method(*method);
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// Checks a bundle with these stored entries.
+fn check_bundle(entries: &[(&str, &[u8])]) -> RunReport {
+    let dir = tempfile::tempdir().unwrap();
+    check(&[&write_file(dir.path(), "all.zip", &stored_zip(entries))])
+}
+
+fn position(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap()
+}
+
+/// Whether the zip `zip_name` is matched to a log called `log_name`.
+fn pairs(zip_name: &str, log_name: &str) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), log_name, &log_for(&zip));
+    let path = write_file(dir.path(), zip_name, &zip);
+    let report = check(&[&path]);
+    let log = only(&report).log.as_ref();
+    log.is_some_and(|log| log.format == LogFormat::Text)
+}
+
+#[test]
+fn pairs_sibling_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let path = write_file(dir.path(), "C.zip", &zip);
+    write_file(dir.path(), "C.log", &log_for(&zip));
+
+    let report = check(&[&path]);
+    let capture = only(&report);
+    assert_eq!(capture.name, path.display().to_string());
+    assert_eq!(capture.diagnosis.verdict, Pass);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact and matches the log's hash."
+    );
+}
+
+#[test]
+fn pairs_browser_suffix() {
+    assert!(pairs("C (1).zip", "C.log"));
+    assert!(pairs("C.zip", "C (12).log"));
+    assert!(pairs("C (1).zip", "C (2).log"));
+    assert!(!pairs("C (x).zip", "C.log"));
+    assert!(!pairs("C ().zip", "C.log"));
+}
+
+#[test]
+fn pairs_other_name_forms() {
+    assert!(pairs("C.ZIP", "C.Log"));
+    assert!(pairs("C.zip", "C.zip.log"));
+    assert!(!pairs("C.zip", "D.log"));
+    assert!(!pairs("C.zip", "C.txt"));
+}
+
+#[test]
+fn closest_log_name_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let path = write_file(dir.path(), "C (1).zip", &zip);
+    write_file(dir.path(), "C (1).zip.log", &log_for(b"third"));
+    write_file(dir.path(), "C.log", &log_for(&zip));
+    assert_eq!(only(&check(&[&path])).diagnosis.verdict, Pass);
+
+    write_file(dir.path(), "C (1).log", &log_for(b"first"));
+    assert_eq!(only(&check(&[&path])).diagnosis.verdict, Warn);
+}
+
+#[test]
+fn log_in_another_folder_is_not_paired() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), "C.zip", &zip);
+    fs::create_dir(dir.path().join("logs")).unwrap();
+    write_file(dir.path(), "logs/C.log", &log_for(&zip));
+
+    let report = check(&[dir.path()]);
+    assert_eq!(
+        verdicts(&report.captures),
+        [("C.zip", Pass), ("C.log", Warn)]
+    );
+    assert!(report.captures[0].log.is_none());
+}
+
+#[test]
+fn one_log_serves_several_zips_and_is_not_reported_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let paths = [
+        write_file(dir.path(), "C.zip", &zip),
+        write_file(dir.path(), "C (1).zip", &zip),
+        write_file(dir.path(), "C.log", &log_for(&zip)),
+    ];
+    let explicit = check(&[&paths[0], &paths[1], &paths[2]]);
+    for report in [check(&[dir.path()]), explicit] {
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            verdicts(&report.captures),
+            [("C (1).zip", Pass), ("C.zip", Pass)]
+        );
+        assert!(report.captures.iter().all(|c| c.log.is_some()));
+    }
+}
+
+#[test]
+fn paired_file_that_is_not_a_velociraptor_log_counts_as_no_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    let log = write_file(dir.path(), "C.log", b"something else\n");
+
+    assert!(only(&check(&[&zip])).log.is_none());
+
+    // Named by the user, it must still be accounted for.
+    let report = check(&[&zip, &log]);
+    assert_eq!(report.captures.len(), 1);
+    let error = only_line(&report.errors);
+    assert!(error.contains("C.log"), "{error}");
+    assert!(error.contains("not a Velociraptor log"), "{error}");
+}
+
+/// The members of a capture whose `log.json` has these contents.
+fn capture_with_log(log: &[u8]) -> Vec<(&str, &[u8])> {
+    CAPTURE
+        .iter()
+        .map(|&(name, data)| (name, if name == "log.json" { log } else { data }))
+        .collect()
+}
+
+#[test]
+fn uses_embedded_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = capture_with_log(LOG_JSON.as_bytes());
+    for zip in [stored_zip(&entries), deflated_zip(&entries)] {
+        let path = write_file(dir.path(), "C.zip", &zip);
+        let report = check(&[&path]);
+        let capture = only(&report);
+        let log = capture.log.as_ref().unwrap();
+        assert_eq!(log.format, LogFormat::Embedded);
+        assert_eq!(log.last_message.as_deref(), Some("Starting"));
+        assert_eq!(capture.diagnosis.verdict, Pass);
+    }
+}
+
+#[test]
+fn damaged_embedded_log_is_read_up_to_the_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let log: String = (0..50_000)
+        .map(|i: u32| {
+            let noise = i.wrapping_mul(2_654_435_761);
+            format!("{{\"level\":\"INFO\",\"message\":\"row {noise}\"}}\n")
+        })
+        .collect();
+    let mut zip = deflated_zip(&capture_with_log(log.as_bytes()));
+    let middle = zip.len() / 2;
+    zip[middle..middle + 4096].fill(0xff);
+    let path = write_file(dir.path(), "C.zip", &zip);
+
+    let report = check(&[&path]);
+    let capture = only(&report);
+    let lines = capture.log.as_ref().unwrap().lines;
+    assert!((1000..50_000).contains(&lines), "{lines}");
+    assert_eq!(capture.diagnosis.verdict, Fail);
+}
+
+#[test]
+fn explicit_file_that_is_not_a_velociraptor_log_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["app.log", "notes.txt"] {
+        let path = write_file(dir.path(), name, b"2026-01-01 service started\n");
+        let report = check(&[&path]);
+        assert!(report.captures.is_empty());
+        let error = only_line(&report.errors);
+        assert!(error.contains(name), "{error}");
+        assert!(error.contains("Velociraptor log"), "{error}");
+    }
+}
+
+#[test]
+fn explicit_file_with_another_extension_is_checked_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let renamed = write_file(dir.path(), "C.bin", &zip);
+    assert!(only(&check(&[&renamed])).zip.is_some());
+    let log = write_file(dir.path(), "C.txt", &log_for(&zip));
+    assert!(only(&check(&[&log])).log.is_some());
+}
+
+#[test]
+fn bundle_children_are_checked_and_paired() {
+    let good = stored_zip(CAPTURE);
+    let cut = truncate(&good, 70);
+    let log = log_for(&good);
+    let outer = bundle(&[
+        ("host/B.zip", cut, Stored),
+        ("host/A.zip", &good, Stored),
+        ("host/A.log", &log, Deflated),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "all.zip", &outer);
+
+    let report = check(&[&path]);
+    let capture = only(&report);
+    assert_eq!(names(&capture.children), ["host/A.zip", "host/B.zip"]);
+    assert_eq!(
+        verdicts(&capture.children),
+        [("A.zip", Pass), ("B.zip", Fail)]
+    );
+    assert_eq!(
+        capture.children[0].diagnosis.conclusion,
+        "The zip is intact and matches the log's hash."
+    );
+    assert!(capture.children[1].log.is_none());
+    assert_eq!(capture.zip.as_ref().unwrap().state, ZipState::Intact);
+    assert_eq!(capture.diagnosis.verdict, Fail);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact. Captures inside: 1 passed, 0 with warnings, 1 failed."
+    );
+}
+
+#[test]
+fn bundle_pairs_only_within_a_folder_and_reports_lone_logs() {
+    let good = stored_zip(CAPTURE);
+    let log = log_for(&good);
+    let report = check_bundle(&[
+        ("a/C.zip", &good),
+        ("b/C.log", &log),
+        ("b/app.log", b"unrelated\n"),
+    ]);
+    let capture = only(&report);
+    assert_eq!(names(&capture.children), ["a/C.zip", "b/C.log"]);
+    assert!(capture.children[0].log.is_none());
+    assert!(capture.children[1].zip.is_none());
+    assert!(capture.children[1].log.is_some());
+    assert_eq!(capture.diagnosis.verdict, Warn);
+}
+
+#[test]
+fn bundle_with_a_bad_entry_is_still_searched() {
+    let good = stored_zip(CAPTURE);
+    let mut outer = stored_zip(&[("C.zip", &good), ("notes.txt", b"some notes")]);
+    let at = position(&outer, b"some notes");
+    outer[at] ^= 1;
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "all.zip", &outer)]);
+    let capture = only(&report);
+    assert_eq!(verdicts(&capture.children), [("C.zip", Pass)]);
+    assert_eq!(capture.diagnosis.verdict, Fail);
+    let conclusion = &capture.diagnosis.conclusion;
+    assert!(conclusion.starts_with("The zip is damaged"), "{conclusion}");
+    assert!(conclusion.contains("1 passed"), "{conclusion}");
+}
+
+#[test]
+fn inner_zip_with_a_damaged_header_fails() {
+    let good = stored_zip(CAPTURE);
+    let mut outer = stored_zip(&[("C.zip", &good)]);
+    outer[0] = 0;
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "all.zip", &outer);
+    for quick in [false, true] {
+        let report = check_with(&[&path], quick);
+        let capture = only(&report);
+        assert_eq!(verdicts(&capture.children), [("C.zip", Fail)]);
+        assert_eq!(capture.diagnosis.verdict, Fail);
+    }
+}
+
+#[test]
+fn damaged_log_in_a_bundle_is_an_error() {
+    let good = stored_zip(CAPTURE);
+    let log = log_for(&good);
+    let mut outer = bundle(&[("C.log", &log, Deflated), ("C.zip", &good, Stored)]);
+    let data = 30 + "C.log".len();
+    outer[data..data + 40].fill(0xff);
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "all.zip", &outer)]);
+    let error = only_line(&report.errors);
+    assert!(error.contains("all.zip/C.log"), "{error}");
+    assert!(report.captures[0].children[0].log.is_none());
+    assert_eq!(report.captures[0].diagnosis.verdict, Fail);
+}
+
+#[test]
+fn quick_mode_searches_bundles_and_never_passes() {
+    let good = stored_zip(CAPTURE);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "all.zip", &stored_zip(&[("C.zip", &good)]));
+    let report = check_with(&[&path], true);
+    let capture = only(&report);
+    assert_eq!(verdicts(&capture.children), [("C.zip", Warn)]);
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    assert!(capture.diagnosis.conclusion.contains("quick check"));
+}
+
+#[test]
+fn compressed_inner_zip() {
+    let good = stored_zip(CAPTURE);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "all.zip", &deflated_zip(&[("C.zip", &good)]));
+    let report = check(&[&path]);
+    let capture = only(&report);
+    assert_eq!(capture.children.len(), 1);
+    assert_not_checked(&capture.children[0]);
+    assert_eq!(capture.diagnosis.verdict, Warn);
+}
+
+#[test]
+fn encrypted_inner_zip() {
+    let good = stored_zip(CAPTURE);
+    let options = SimpleFileOptions::default()
+        .compression_method(Stored)
+        .with_aes_encryption(AesMode::Aes256, "secret");
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(
+        dir.path(),
+        "all.zip",
+        &zip_with(&[("C.zip", &good)], options),
+    );
+    let report = check(&[&path]);
+    let child = &only(&report).children[0];
+    assert_not_checked(child);
+    assert!(child.diagnosis.conclusion.contains("encrypted"));
+}
+
+#[test]
+fn encrypted_log_in_a_bundle_is_an_error() {
+    let good = stored_zip(CAPTURE);
+    let options = SimpleFileOptions::default().with_aes_encryption(AesMode::Aes256, "secret");
+    let outer = zip_with(&[("C.zip", &good), ("C.log", b"log")], options);
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "all.zip", &outer)]);
+    let error = only_line(&report.errors);
+    assert!(error.contains("C.log: it is encrypted"), "{error}");
+}
+
+#[test]
+fn nesting_stops_after_four_levels() {
+    let mut zip = stored_zip(CAPTURE);
+    for _ in 0..5 {
+        zip = stored_zip(&[("inner.zip", &zip)]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "all.zip", &zip)]);
+    let mut capture = only(&report);
+    for _ in 0..4 {
+        assert_eq!(capture.diagnosis.verdict, Warn);
+        capture = &capture.children[0];
+        assert!(capture.zip.is_some());
+    }
+    assert_not_checked(&capture.children[0]);
+}
+
+#[test]
+fn nested_bundles_count_their_captures() {
+    let good = stored_zip(CAPTURE);
+    let inner = stored_zip(&[("A.zip", &good), ("B.zip", &good)]);
+    let mut damaged = stored_zip(&[("A.zip", &good), ("notes.txt", b"some notes")]);
+    let at = position(&damaged, b"some notes");
+    damaged[at] ^= 1;
+    let report = check_bundle(&[("x.zip", &inner), ("y.zip", &damaged)]);
+    // The second bundle is itself damaged, though the capture in it is not.
+    assert_eq!(
+        only(&report).diagnosis.conclusion,
+        "The zip is intact. Captures inside: 3 passed, 0 with warnings, 1 failed."
+    );
+}
+
+#[test]
+fn unrelated_zip_in_a_bundle_is_not_counted_as_a_capture() {
+    let good = stored_zip(CAPTURE);
+    let other = stored_zip(&[("notes.txt", b"hello")]);
+    let report = check_bundle(&[("C.zip", &good), ("other.zip", &other)]);
+    let capture = only(&report);
+    assert_eq!(capture.children[1].diagnosis.conclusion, NOT_A_CAPTURE);
+    assert_eq!(capture.diagnosis.verdict, Pass);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact. Captures inside: 1 passed, 0 with warnings, 0 failed. Intact zips that are not captures: 1."
+    );
+}
+
+#[test]
+fn unrelated_zip_passes_as_not_a_capture() {
+    let report = check_bundle(&[("notes.txt", b"hello")]);
+    let capture = only(&report);
+    assert_eq!(capture.diagnosis.verdict, Pass);
+    assert_eq!(capture.diagnosis.conclusion, NOT_A_CAPTURE);
+    assert!(capture.children.is_empty());
+}
+
+#[test]
+fn evidence_zip_not_descended() {
+    let mut entries = CAPTURE.to_vec();
+    entries.push(("uploads/auto/C%3A/broken.zip", b"PK\x03\x04 cut off"));
+    let report = check_bundle(&entries);
+    let capture = only(&report);
+    assert_eq!(capture.diagnosis.verdict, Pass);
+    assert!(capture.children.is_empty());
+}
+
+#[test]
+fn macos_stub_ignored() {
+    let good = stored_zip(CAPTURE);
+    let report = check_bundle(&[("C.zip", &good), ("__MACOSX/._C.zip", b"stub")]);
+    assert_eq!(names(&only(&report).children), ["C.zip"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "C.zip", &good);
+    write_file(dir.path(), "._C.zip", b"stub");
+    only(&check(&[dir.path()]));
+}
+
+#[test]
+fn extracted_capture_in_a_bundle_is_skipped_visibly() {
+    let good = stored_zip(CAPTURE);
+    let report = check_bundle(&[
+        ("C.zip", &good),
+        ("host/C/collection_context.json", b"{}"),
+        ("host/C/uploads/broken.zip", b"PK"),
+        ("host/C/uploads/x/collection_context.json", b"{}"),
+    ]);
+    assert_eq!(names(&only(&report).children), ["C.zip"]);
+    let skipped = only_line(&report.skipped);
+    assert!(skipped.contains("all.zip/host/C:"), "{skipped}");
+    assert!(skipped.contains("extracted"), "{skipped}");
+}
+
+#[test]
+fn extracted_capture_folder_is_skipped_visibly() {
+    let dir = tempfile::tempdir().unwrap();
+    let extracted = dir.path().join("C");
+    fs::create_dir_all(extracted.join("uploads")).unwrap();
+    write_file(&extracted, "collection_context.json", b"{}");
+    write_file(&extracted, "uploads/broken.zip", b"PK");
+    write_file(dir.path(), "D.zip", &stored_zip(CAPTURE));
+
+    // Naming the folder too must not list it twice.
+    let report = check(&[dir.path(), &extracted]);
+    assert_eq!(verdicts(&report.captures), [("D.zip", Pass)]);
+    let skipped = only_line(&report.skipped);
+    let expected = extracted.display().to_string();
+    assert!(skipped.starts_with(&expected), "{skipped}");
+}
+
+#[test]
+fn folder_ignores_unrelated_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    write_file(dir.path(), "app.log", b"2026-01-01 service started\n");
+    write_file(dir.path(), "notes.txt", b"hello");
+    assert!(only(&check(&[dir.path()])).name.ends_with("C.zip"));
+}
+
+#[test]
+fn lone_velociraptor_log_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "C.log", &log_for(b"zip"));
+    for input in [dir.path(), &path] {
+        let report = check(&[input]);
+        let capture = only(&report);
+        assert!(capture.zip.is_none());
+        assert!(capture.log.is_some());
+        assert_eq!(capture.diagnosis.verdict, Warn);
+        assert!(capture.diagnosis.conclusion.contains("no zip"));
+    }
+}
+
+#[test]
+fn missing_input_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    let report = check(&[&dir.path().join("absent.zip"), &good]);
+    assert_eq!(verdicts(&report.captures), [("C.zip", Pass)]);
+    let error = only_line(&report.errors);
+    assert!(error.contains("absent.zip"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_inputs_are_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), "A.zip", &zip);
+    let locked = [
+        write_file(dir.path(), "B.zip", &zip),
+        write_file(dir.path(), "C.log", b""),
+        dir.path().join("folder"),
+    ];
+    fs::create_dir(&locked[2]).unwrap();
+    for path in &locked {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let report = check(&[dir.path()]);
+    fs::set_permissions(&locked[2], fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(report.errors.len(), 3, "{:?}", report.errors);
+    for path in &locked {
+        let path = path.display().to_string();
+        let error = report.errors.iter().find(|e| e.starts_with(&path)).unwrap();
+        assert!(error.contains("denied"), "{error}");
+    }
+    assert_eq!(
+        verdicts(&report.captures),
+        [("A.zip", Pass), ("B.zip", Warn)]
+    );
+    let conclusion = &report.captures[1].diagnosis.conclusion;
+    assert!(conclusion.contains("not checked"), "{conclusion}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_followed_only_when_named() {
+    use std::os::unix::fs::symlink;
+
+    let real = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let target = write_file(real.path(), "C.zip", &zip);
+    write_file(real.path(), "C.log", &log_for(&zip));
+    let links = tempfile::tempdir().unwrap();
+    let file_link = links.path().join("link.zip");
+    let folder_link = links.path().join("folder");
+    symlink(&target, &file_link).unwrap();
+    symlink(real.path(), &folder_link).unwrap();
+
+    let report = check(&[links.path()]);
+    assert!(report.captures.is_empty());
+    assert_eq!(report.skipped.len(), 2, "{:?}", report.skipped);
+
+    assert!(only(&check(&[&folder_link])).zip.is_some());
+    // The log lies beside the link's target.
+    let report = check(&[&file_link, &target, real.path()]);
+    let capture = only(&report);
+    assert_eq!(capture.name, file_link.display().to_string());
+    assert!(capture.log.as_ref().unwrap().container_hash.is_some());
+}
+
+#[test]
+fn file_reached_twice_is_checked_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    let log = write_file(dir.path(), "D.log", &log_for(b"zip"));
+    let respelled = dir.path().join(".").join("C.zip");
+    let report = check(&[&zip, dir.path(), &respelled, &log]);
+    assert_eq!(
+        verdicts(&report.captures),
+        [("C.zip", Pass), ("D.log", Warn)]
+    );
+}
+
+#[test]
+fn unrelated_log_found_first_and_then_named_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = write_file(dir.path(), "app.log", b"unrelated\n");
+    let report = check(&[dir.path(), &log]);
+    assert!(only_line(&report.errors).contains("app.log"));
+}
+
+#[test]
+fn results_are_sorted_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let b = write_file(dir.path(), "B.zip", &zip);
+    let a = write_file(dir.path(), "A.zip", &zip);
+    let log = write_file(dir.path(), "AB.log", &log_for(b"zip"));
+    assert_eq!(
+        verdicts(&check(&[&log, &b, &a]).captures),
+        [("A.zip", Pass), ("AB.log", Warn), ("B.zip", Pass)]
+    );
+}
+
+#[test]
+fn progress_receives_every_hashed_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let paths = [
+        write_file(dir.path(), "A.zip", &zip),
+        write_file(dir.path(), "B.zip", &zip),
+    ];
+    let total = AtomicU64::new(0);
+    run(&paths, &Options { quick: false }, &|bytes| {
+        total.fetch_add(bytes, Ordering::Relaxed);
+    });
+    assert_eq!(total.into_inner(), 2 * zip.len() as u64);
+}
+
+/// Every path under `dir`, with its size and modification time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    walkdir::WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            let modified = metadata.modified().unwrap();
+            (entry.into_path(), metadata.len(), modified)
+        })
+        .collect()
+}
+
+#[test]
+fn inputs_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    let log = log_for(&good);
+    let outer = bundle(&[
+        ("A.zip", &good, Stored),
+        ("A.log", &log, Deflated),
+        ("B.zip", &good, Deflated),
+    ]);
+    write_file(dir.path(), "all.zip", &outer);
+    write_file(dir.path(), "C.zip", truncate(&good, 70));
+    write_file(dir.path(), "C.log", &log);
+    let before = snapshot(dir.path());
+    assert_eq!(check(&[dir.path()]).captures.len(), 2);
+    assert_eq!(snapshot(dir.path()), before);
+}

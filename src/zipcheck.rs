@@ -136,7 +136,7 @@ struct Directory {
 }
 
 /// An entry as the directory describes it.
-struct Entry {
+pub struct Entry {
     name: Box<[u8]>,
     flags: u16,
     method: u16,
@@ -145,6 +145,80 @@ struct Entry {
     size: u64,
     /// Where its local header starts.
     offset: u64,
+}
+
+impl Entry {
+    pub fn name(&self) -> String {
+        String::from_utf8_lossy(&self.name).into_owned()
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.flags & ENCRYPTED_FLAG != 0
+    }
+
+    pub fn is_stored(&self) -> bool {
+        self.method == STORED
+    }
+}
+
+/// Access to the entries of a zip, without checking their contents: that is
+/// what [`check`] does.
+pub struct Contents {
+    src: Source,
+    directory: Directory,
+}
+
+impl Contents {
+    /// Gives `None` when the directory is missing or damaged.
+    pub fn open(src: &Source) -> io::Result<Option<Self>> {
+        // `check` reports the findings.
+        let directory = open_directory(src, &mut Vec::new())?;
+        Ok(directory.map(|directory| Self {
+            src: src.clone(),
+            directory,
+        }))
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.directory.entries
+    }
+
+    /// The entry's data as it lies in the file, still compressed or encrypted
+    /// if it was. Gives `None` when its local header is damaged.
+    pub fn raw(&self, entry: &Entry) -> io::Result<Option<Source>> {
+        let data_start = find_data(&mut self.src.open()?, entry, self.directory.start)?;
+        Ok(data_start.map(|start| self.src.slice(start, entry.compressed_size)))
+    }
+
+    /// Streams the entry's decompressed data. Neither its CRC nor its size is
+    /// compared.
+    pub fn read(&self, entry: &Entry) -> io::Result<Box<dyn Read>> {
+        if entry.is_encrypted() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "it is encrypted",
+            ));
+        }
+        let Some(raw) = self.raw(entry)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "it is damaged in the zip",
+            ));
+        };
+        let data = BufReader::with_capacity(SMALL_BUFFER, raw.open()?);
+        let contents: Box<dyn Read> = match entry.method {
+            STORED => Box::new(data),
+            DEFLATE => Box::new(DeflateDecoder::new(data)),
+            DEFLATE64 => Box::new(Deflate64Decoder::with_buffer(data)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "its compression method is not supported",
+                ));
+            }
+        };
+        Ok(Box::new(contents.take(entry.size)))
+    }
 }
 
 /// Reads the directory. Gives `None`, with a finding, when it is missing or
@@ -400,7 +474,7 @@ fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
     let mut encrypted = Tally::default();
     let mut unsupported = Tally::default();
     for entry in &directory.entries {
-        if entry.flags & ENCRYPTED_FLAG != 0 {
+        if entry.is_encrypted() {
             encrypted.add(&entry.name);
         } else if !matches!(entry.method, STORED | DEFLATE | DEFLATE64) {
             unsupported.add(&entry.name);
@@ -431,7 +505,7 @@ fn entry_is_good(
     let Some(data_start) = find_data(reader, entry, directory_start)? else {
         return Ok(false);
     };
-    if entry.flags & ENCRYPTED_FLAG != 0 {
+    if entry.is_encrypted() {
         return Ok(true);
     }
     match entry.method {
