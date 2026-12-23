@@ -51,3 +51,26 @@ pub struct LogReport {
     pub out_of_space: bool,
     pub findings: Vec<Finding>,
 }
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipState {
+    /// Every entry was read and matches its CRC and size.
+    Intact,
+    /// Nothing is known to be wrong, but not everything could be checked.
+    Partial,
+    Damaged,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ZipReport {
+    pub state: ZipState,
+    /// Lowercase hex. `None` in quick mode.
+    pub sha256: Option<String>,
+    pub size: u64,
+    /// Entries in the zip directory, or 0 when it cannot be read.
+    pub entries: u64,
+    /// Whether this is a Velociraptor capture. `false` when the directory
+    /// cannot be read.
+    pub is_capture: bool,
+    pub findings: Vec<Finding>,
+}
