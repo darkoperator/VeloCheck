@@ -166,7 +166,10 @@ fn intact_without_log_passes() {
 #[test]
 fn intact_with_embedded_log_passes() {
     let d = check(Some(&zip(Intact)), Some(&log(Unknown, None)), Pass);
-    says(&d, "cannot show whether the collection finished");
+    assert_eq!(
+        d.conclusion,
+        "The zip is intact. There is no separate `.log`, so its hash could not be compared."
+    );
     assert!(d.actions.is_empty(), "{d:?}");
 }
 

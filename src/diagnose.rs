@@ -54,7 +54,10 @@ fn intact(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
         Some(log) if log.completion == Completion::Complete => {
             "The zip is intact and the log shows a finished collection. There is no hash to compare."
         }
-        Some(_) => "The zip is intact. Its log cannot show whether the collection finished.",
+        // Only the log inside the zip, which has no hash.
+        Some(_) => {
+            "The zip is intact. There is no separate `.log`, so its hash could not be compared."
+        }
     };
     Diagnosis {
         verdict: Verdict::Pass,
