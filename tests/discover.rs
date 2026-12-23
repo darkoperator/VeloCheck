@@ -216,7 +216,7 @@ fn one_log_serves_several_zips_and_is_not_reported_alone() {
 }
 
 #[test]
-fn paired_file_that_is_not_a_velociraptor_log_counts_as_no_log() {
+fn named_paired_file_that_is_not_a_velociraptor_log_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let zip = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
     let log = write_file(dir.path(), "C.log", b"something else\n");
@@ -914,7 +914,7 @@ fn symlinked_log_that_was_not_named_is_mentioned() {
         assert_eq!(capture.diagnosis.verdict, Warn);
         assert_eq!(
             capture.diagnosis.conclusion,
-            "The zip is intact. Its log `C.log` is a symbolic link, which was not followed."
+            "The zip is intact. Its log `C.log` is a symbolic link, which was found but not followed."
         );
         assert_eq!(
             capture.diagnosis.actions,
@@ -1037,4 +1037,183 @@ fn captures_beside_one_extracted_at_the_root_of_a_bundle_are_checked() {
 
     // An ordinary capture's own evidence is not worth a line.
     assert!(check_bundle(CAPTURE).skipped.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn closest_log_that_was_not_followed_is_not_replaced_by_a_looser_one() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    let zip = write_file(dir.path(), "C (1).zip", &good);
+    let target = write_file(elsewhere.path(), "right.log", &log_for(&good));
+    symlink(&target, dir.path().join("C (1).log")).unwrap();
+    write_file(dir.path(), "C.log", &log_for(&good));
+
+    let report = check(&[&zip]);
+    let capture = only(&report);
+    assert!(capture.log.is_none());
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact. Its log `C (1).log` is a symbolic link, which was found but not followed."
+    );
+    assert!(only_line(&report.skipped).contains("C (1).log: a symbolic link"));
+}
+
+/// A folder with `D.zip`, and one with a symlink to it named `C.zip`.
+#[cfg(unix)]
+fn linked_zip() -> (tempfile::TempDir, tempfile::TempDir, Vec<u8>) {
+    let other = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    let target = write_file(other.path(), "D.zip", &good);
+    std::os::unix::fs::symlink(&target, dir.path().join("C.zip")).unwrap();
+    (other, dir, good)
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_are_found_beside_every_name_of_a_zip() {
+    let (other, dir, _) = linked_zip();
+    let link = dir.path().join("C.zip");
+    write_file(dir.path(), "C.log", &log_for(b"other zip"));
+    for inputs in [[other.path(), &link], [&link, other.path()]] {
+        let report = check(&inputs);
+        let capture = only(&report);
+        assert_eq!(capture.diagnosis.verdict, Warn);
+        let conclusion = &capture.diagnosis.conclusion;
+        assert!(conclusion.contains("hash differs"), "{conclusion}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_one_of_two_logs_for_a_zip_is_used() {
+    let (other, dir, good) = linked_zip();
+    let link = dir.path().join("C.zip");
+    let beside_link = write_file(dir.path(), "C.log", &log_for(&good));
+    let beside_target = write_file(other.path(), "D.log", &log_for(b"other zip"));
+
+    // Only the link is named, so the log beside it is preferred.
+    for inputs in [[other.path(), &link], [&link, other.path()]] {
+        let report = check(&inputs);
+        assert_eq!(only(&report).diagnosis.verdict, Pass);
+        let skipped = only_line(&report.skipped);
+        assert!(skipped.contains("D.log: not used"), "{skipped}");
+    }
+    // A named log comes before one beside a named zip.
+    for inputs in [[&beside_target, &link], [&link, &beside_target]] {
+        let report = check(&inputs.map(|path| path.as_path()));
+        assert_eq!(only(&report).diagnosis.verdict, Warn);
+        let skipped = only_line(&report.skipped);
+        let expected = format!("{}: not used", beside_link.display());
+        assert!(skipped.starts_with(&expected), "{skipped}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unusable_preferred_log_still_warns_when_another_log_is_used() {
+    let (other, dir, good) = linked_zip();
+    write_file(dir.path(), "C.log", b"");
+    write_file(other.path(), "D.log", &log_for(&good));
+    let report = check(&[&dir.path().join("C.zip")]);
+    let capture = only(&report);
+    assert!(capture.log.as_ref().unwrap().container_hash.is_some());
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    let conclusion = &capture.diagnosis.conclusion;
+    assert!(conclusion.contains("`C.log` is empty"), "{conclusion}");
+}
+
+const EMPTY_LOG: &str = " Its log `C.log` is empty. A full disk is a likely cause.";
+const NOT_A_LOG: &str = " Its log `C.log` is not a Velociraptor log.";
+
+#[test]
+fn empty_or_unrecognized_paired_log_warns() {
+    let good = stored_zip(CAPTURE);
+    let dir = tempfile::tempdir().unwrap();
+    for (log, sentence) in [(&b""[..], EMPTY_LOG), (b"something else\n", NOT_A_LOG)] {
+        write_file(dir.path(), "C.log", log);
+
+        let zip = write_file(dir.path(), "C.zip", &good);
+        let report = check(&[&zip]);
+        let diagnosis = &only(&report).diagnosis;
+        assert_eq!(diagnosis.verdict, Warn);
+        assert_eq!(
+            diagnosis.conclusion,
+            format!("The zip is intact.{sentence}")
+        );
+        assert_eq!(
+            diagnosis.actions,
+            ["Get the original `C.log` from the endpoint and run this check again."]
+        );
+
+        write_file(dir.path(), "C.zip", truncate(&good, 70));
+        let report = check(&[&zip]);
+        let diagnosis = &only(&report).diagnosis;
+        assert_eq!(diagnosis.verdict, Fail);
+        assert!(diagnosis.conclusion.ends_with(sentence), "{diagnosis:?}");
+
+        // A log beside an ordinary zip need not belong to it.
+        write_file(dir.path(), "C.zip", &stored_zip(&[("notes.txt", b"hello")]));
+        let report = check(&[&zip]);
+        let diagnosis = &only(&report).diagnosis;
+        assert_eq!(diagnosis.verdict, Pass);
+        assert_eq!(diagnosis.conclusion, NOT_A_CAPTURE);
+
+        let report = check_bundle(&[("a/C.zip", &good), ("a/C.log", log)]);
+        let child = &only(&report).children[0].diagnosis;
+        assert_eq!(child.verdict, Warn);
+        assert_eq!(child.conclusion, format!("The zip is intact.{sentence}"));
+    }
+}
+
+#[test]
+fn named_empty_log_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = write_file(dir.path(), "C.log", b"");
+    let report = check(&[&log]);
+    assert!(report.captures.is_empty());
+    assert!(only_line(&report.errors).contains("C.log: this log is empty"));
+}
+
+#[test]
+fn extracted_capture_without_evidence_folders_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let extracted = dir.path().join("X");
+    fs::create_dir(&extracted).unwrap();
+    write_file(&extracted, "collection_context.json", b"{}");
+    let report = check(&[dir.path()]);
+    let expected = format!(
+        "{}: an extracted capture that was not checked",
+        extracted.display()
+    );
+    assert_eq!(report.skipped, [expected]);
+
+    let report = check_bundle(&[("X/collection_context.json", b"{}")]);
+    let skipped = only_line(&report.skipped);
+    assert!(
+        skipped.ends_with("all.zip/X: an extracted capture that was not checked"),
+        "{skipped}"
+    );
+}
+
+#[test]
+fn evidence_folder_that_was_searched_is_not_listed_as_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let uploads = dir.path().join("uploads");
+    fs::create_dir(&uploads).unwrap();
+    write_file(dir.path(), "collection_context.json", b"{}");
+    write_file(&uploads, "C.zip", &stored_zip(CAPTURE));
+    for inputs in [[dir.path(), &uploads], [&uploads, dir.path()]] {
+        let report = check(&inputs);
+        assert_eq!(verdicts(&report.captures), [("C.zip", Pass)]);
+        let listed = report.skipped.iter().any(|line| line.contains("uploads"));
+        assert!(!listed, "{:?}", report.skipped);
+        // What is not in `uploads` was still not checked.
+        assert!(only_line(&report.skipped).ends_with("an extracted capture that was not checked"));
+    }
 }

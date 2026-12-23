@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -22,8 +22,9 @@ const CAPTURE_MARKER: &str = "collection_context.json";
 const HOLDS_EXTRACTED: &str = "holds an extracted capture whose log was not checked.";
 const GET_ORIGINAL: &str = "Ask for the original capture zip and its `.log`. Copies of an extracted capture cannot be checked against the collector's hash.";
 /// The subfolders of a capture that hold what was collected.
-const EVIDENCE_FOLDERS: [&str; 2] = ["uploads", "results"];
+const EVIDENCE_FOLDERS: [&str; 2] = ["results", "uploads"];
 const EVIDENCE: &str = "evidence of an extracted capture; the files in it were not checked";
+const EXTRACTED: &str = "an extracted capture that was not checked";
 const SYMLINK: &str = "a symbolic link; name it to check its target";
 
 pub struct Options {
@@ -92,7 +93,7 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
                 let zip = disk_logs.zip_beside(&file, &mut run);
                 captures.push((file.path, lone_log(name, *log, zip.as_deref())));
             }
-            LogFile::Other if file.named => {
+            LogFile::Other if file.is_named() => {
                 let reason = if has_extension(&name, "log") {
                     "this is not a Velociraptor log"
                 } else {
@@ -100,7 +101,8 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
                 };
                 run.error(&name, reason);
             }
-            LogFile::Other | LogFile::Unreadable => {}
+            LogFile::Empty if file.is_named() => run.error(&name, "this log is empty"),
+            LogFile::Other | LogFile::Empty | LogFile::Unreadable => {}
         }
     }
     captures.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -117,22 +119,46 @@ enum Kind {
     Log,
 }
 
+/// One of the names that a file was reached by.
+struct Place {
+    path: PathBuf,
+    /// As `entry_path` gives it, to recognize another spelling of this name.
+    entry: PathBuf,
+    /// Whether the user gave this name, rather than a folder it is in.
+    named: bool,
+}
+
 struct FoundFile {
-    /// As given or found.
+    /// As given or found: the first of its places, but for a zip the first with
+    /// the name of a zip.
     path: PathBuf,
     /// Without symlinks, to recognize a file that is reached twice.
     real: PathBuf,
     kind: Kind,
-    /// Whether the user named this file, rather than a folder it is in.
-    named: bool,
+    /// Where to look for files beside this one. Includes `real`.
+    places: Vec<Place>,
 }
 
 impl FoundFile {
-    /// Where to look for files beside this one: for a symlink, its target's
-    /// folder counts too.
-    fn locations(&self) -> impl Iterator<Item = &Path> {
-        let target = self.path.is_symlink().then_some(&*self.real);
-        [&*self.path].into_iter().chain(target)
+    fn is_named(&self) -> bool {
+        self.places.iter().any(|place| place.named)
+    }
+
+    fn add_place(&mut self, path: &Path, entry: PathBuf, named: bool) {
+        match self.places.iter_mut().find(|place| place.entry == entry) {
+            Some(place) => {
+                // `real` can be there already, under a name the user never saw.
+                if named && !place.named {
+                    place.path = path.to_path_buf();
+                }
+                place.named |= named;
+            }
+            None => self.places.push(Place {
+                path: path.to_path_buf(),
+                entry,
+                named,
+            }),
+        }
     }
 }
 
@@ -144,6 +170,8 @@ struct Search<'r, 'p> {
     folders: HashSet<PathBuf>,
     /// The files that the user named, as `entry_path` gives them.
     named: HashSet<PathBuf>,
+    /// The folders of extracted captures.
+    extracted: Vec<PathBuf>,
 }
 
 impl<'r, 'p> Search<'r, 'p> {
@@ -153,6 +181,7 @@ impl<'r, 'p> Search<'r, 'p> {
             files: HashMap::new(),
             folders: HashSet::new(),
             named: HashSet::new(),
+            extracted: Vec::new(),
         }
     }
 
@@ -174,6 +203,7 @@ impl<'r, 'p> Search<'r, 'p> {
                 self.run.error(&input.display().to_string(), error);
             }
         }
+        self.list_extracted();
         let mut files: Vec<_> = self.files.into_values().collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         (files, self.named)
@@ -181,22 +211,46 @@ impl<'r, 'p> Search<'r, 'p> {
 
     fn add(&mut self, path: &Path, kind: Kind, named: bool) -> io::Result<()> {
         let real = path.canonicalize()?;
+        let entry = entry_path(path)?;
         if named {
-            self.named.insert(entry_path(path)?);
+            self.named.insert(entry.clone());
         }
         let file = self.files.entry(real.clone()).or_insert_with(|| FoundFile {
             path: path.to_path_buf(),
-            real,
+            real: real.clone(),
             kind,
-            named,
+            places: Vec::new(),
         });
-        file.named |= named;
+        file.add_place(path, entry, named);
+        file.add_place(&real, real.clone(), false);
         // A symlink can give a zip the name of a log.
         if kind == Kind::Zip && file.kind == Kind::Log {
             file.kind = kind;
             file.path = path.to_path_buf();
         }
         Ok(())
+    }
+
+    /// Lists what was not searched of each extracted capture. Only after the
+    /// search is it known whether the user named an evidence folder too.
+    fn list_extracted(&mut self) {
+        for folder in &self.extracted {
+            let mut any = false;
+            for name in EVIDENCE_FOLDERS {
+                let evidence = folder.join(name);
+                if evidence.is_dir()
+                    && !evidence
+                        .canonicalize()
+                        .is_ok_and(|real| self.folders.contains(&real))
+                {
+                    self.run.skip(&evidence.display().to_string(), EVIDENCE);
+                    any = true;
+                }
+            }
+            if !any {
+                self.run.skip(&folder.display().to_string(), EXTRACTED);
+            }
+        }
     }
 
     fn search(&mut self, folder: &Path) {
@@ -222,14 +276,10 @@ impl<'r, 'p> Search<'r, 'p> {
                 let is_evidence = !is_root && is_evidence_folder(path);
                 // If this fails, so does listing the folder, which is reported.
                 let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                let is_known = self.folders.contains(&real);
-                if is_evidence && !is_known {
-                    self.run.skip(&path.display().to_string(), EVIDENCE);
-                }
-                if is_stub || is_evidence || is_known {
+                if is_stub || is_evidence || !self.folders.insert(real) {
                     walk.skip_current_dir();
-                } else {
-                    self.folders.insert(real);
+                } else if path.join(CAPTURE_MARKER).exists() {
+                    self.extracted.push(path.to_path_buf());
                 }
                 continue;
             }
@@ -294,6 +344,7 @@ fn kind_of(path: &Path) -> io::Result<Kind> {
 #[derive(Clone)]
 enum LogFile {
     Log(Box<LogReport>),
+    Empty,
     /// Not a Velociraptor log.
     Other,
     /// Already reported as an error.
@@ -307,11 +358,9 @@ impl LogFile {
                 report: Some(*report),
                 problem: None,
             },
-            Self::Other => ZipLog::default(),
-            Self::Unreadable => ZipLog {
-                report: None,
-                problem: Some(LogProblem::Unreadable(name)),
-            },
+            Self::Empty => LogProblem::Empty(name).into(),
+            Self::Other => LogProblem::NotVelociraptor(name).into(),
+            Self::Unreadable => LogProblem::Unreadable(name).into(),
         }
     }
 }
@@ -320,49 +369,83 @@ impl LogFile {
 #[derive(Default)]
 struct Names {
     zips: Vec<String>,
-    /// Logs that may be read: not symlinks, unless the user named them.
     logs: Vec<String>,
-    /// The other logs.
-    unfollowed: Vec<String>,
+    /// Those of `logs` that must not be read: symlinks that the user did not
+    /// name.
+    unfollowed: HashSet<String>,
 }
 
 /// The log that belongs to a zip.
 #[derive(Default)]
 struct ZipLog {
     report: Option<LogReport>,
-    /// Why a log that was found gave no report.
+    /// Why the best match gave no report. `report` is then from another log.
     problem: Option<LogProblem>,
+}
+
+impl From<LogProblem> for ZipLog {
+    fn from(problem: LogProblem) -> Self {
+        Self {
+            report: None,
+            problem: Some(problem),
+        }
+    }
 }
 
 /// Holds the log's name.
 enum LogProblem {
     Unreadable(String),
     NotFollowed(String),
+    Empty(String),
+    NotVelociraptor(String),
 }
 
 impl LogProblem {
+    /// Whether the file may simply have nothing to do with the zip.
+    fn may_be_unrelated(&self) -> bool {
+        matches!(self, Self::Empty(_) | Self::NotVelociraptor(_))
+    }
+
     /// Makes the diagnosis at least a warning that says what is wrong.
     fn add_to(&self, diagnosis: &mut Diagnosis) {
-        let (sentence, action) = match self {
-            Self::Unreadable(name) => {
-                let name = clean(name);
-                (
-                    format!(" Its log `{name}` could not be read."),
-                    format!("Get a readable copy of `{name}` and run this check again."),
-                )
+        let (Self::Unreadable(name)
+        | Self::NotFollowed(name)
+        | Self::Empty(name)
+        | Self::NotVelociraptor(name)) = self;
+        let name = clean(name);
+        let problem = match self {
+            Self::Unreadable(_) => "could not be read.",
+            Self::NotFollowed(_) => "is a symbolic link, which was found but not followed.",
+            Self::Empty(_) => "is empty. A full disk is a likely cause.",
+            Self::NotVelociraptor(_) => "is not a Velociraptor log.",
+        };
+        let sentence = format!(" Its log `{name}` {problem}");
+        let action = match self {
+            Self::Unreadable(_) => {
+                format!("Get a readable copy of `{name}` and run this check again.")
             }
-            Self::NotFollowed(name) => {
-                let name = clean(name);
-                (
-                    format!(" Its log `{name}` is a symbolic link, which was not followed."),
-                    format!("Run this check again and name both the zip and `{name}`."),
-                )
+            Self::NotFollowed(_) => {
+                format!("Run this check again and name both the zip and `{name}`.")
+            }
+            Self::Empty(_) | Self::NotVelociraptor(_) => {
+                format!("Get the original `{name}` from the endpoint and run this check again.")
             }
         };
         diagnosis.verdict = diagnosis.verdict.max(Verdict::Warn);
         diagnosis.conclusion += &sentence;
         diagnosis.actions.push(action);
     }
+}
+
+/// A log that matches one of the names of a zip.
+struct Candidate {
+    path: PathBuf,
+    /// Without symlinks.
+    real: PathBuf,
+    /// Whether it may be read.
+    followed: bool,
+    /// Lower is better: named logs, then logs beside a name the user gave.
+    rank: (bool, bool),
 }
 
 /// Reads logs from disk, each only once.
@@ -378,39 +461,90 @@ struct DiskLogs {
 }
 
 impl DiskLogs {
-    /// The log that belongs to the zip.
+    /// The log that belongs to the zip. If different names of the zip have
+    /// different logs, the others are listed as skipped.
     fn beside(&mut self, zip: &FoundFile, run: &mut Run) -> ZipLog {
-        let mut problem = None;
-        for path in zip.locations() {
-            let names = self.names_beside(path, run);
-            let zip_name = file_name(path);
-            let log = pick_log(&zip_name, &names.logs).map(|name| path.with_file_name(name));
-            if let Some(name) = pick_log(&zip_name, &names.unfollowed) {
-                let link = path.with_file_name(name);
-                run.skip(&link.display().to_string(), SYMLINK);
-                problem = Some(LogProblem::NotFollowed(name.to_string()));
+        let mut candidates = self.candidates(zip, run).into_iter();
+        let Some(best) = candidates.next() else {
+            return ZipLog::default();
+        };
+        let mut used = best.path.display().to_string();
+        let mut log = self.try_candidate(&best, run);
+        for other in candidates {
+            // Another log still gives findings when the best one gives none.
+            if other.followed && log.report.is_none() {
+                log.report = self.try_candidate(&other, run).report;
+                if log.report.is_some() {
+                    used = other.path.display().to_string();
+                    continue;
+                }
             }
-            let Some(log) = log else {
+            let place = other.path.display().to_string();
+            if other.followed {
+                let zip = zip.path.display();
+                run.skip(
+                    &place,
+                    &format!("not used for `{zip}`, which has the log `{used}`"),
+                );
+                self.paired.insert(other.real);
+            } else {
+                run.skip(&place, SYMLINK);
+            }
+        }
+        log
+    }
+
+    /// The best match beside each name of the zip, each log once, best first.
+    fn candidates(&mut self, zip: &FoundFile, run: &mut Run) -> Vec<Candidate> {
+        let mut candidates = Vec::new();
+        for place in &zip.places {
+            let names = self.names_beside(&place.path, run);
+            let Some(name) = pick_log(&file_name(&place.path), &names.logs) else {
                 continue;
             };
-            let real = log.canonicalize().unwrap_or_else(|_| log.clone());
-            let file = self.read(&log, &real, run);
-            if !matches!(file, LogFile::Other) {
-                self.paired.insert(real);
-                return file.for_zip(file_name(&log));
+            let followed = !names.unfollowed.contains(name);
+            let path = place.path.with_file_name(name);
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            // A symlink can give the zip itself the name of a log.
+            if real == zip.real {
+                continue;
             }
+            let is_named = entry_path(&path).is_ok_and(|entry| self.named.contains(&entry));
+            candidates.push(Candidate {
+                path,
+                real,
+                followed,
+                rank: (!is_named, !place.named),
+            });
         }
-        ZipLog {
-            report: None,
-            problem,
+        // A symlink does not matter if its target is a match as well.
+        candidates.sort_by(|a, b| {
+            (&a.real, !a.followed, a.rank, &a.path).cmp(&(&b.real, !b.followed, b.rank, &b.path))
+        });
+        candidates.dedup_by(|a, b| a.real == b.real);
+        candidates.sort_by(|a, b| (a.rank, &a.path).cmp(&(b.rank, &b.path)));
+        candidates
+    }
+
+    fn try_candidate(&mut self, log: &Candidate, run: &mut Run) -> ZipLog {
+        let name = file_name(&log.path);
+        if !log.followed {
+            run.skip(&log.path.display().to_string(), SYMLINK);
+            return LogProblem::NotFollowed(name).into();
         }
+        let file = self.read(&log.path, &log.real, run);
+        // The user must hear about a named file that is no use as a log.
+        if !matches!(file, LogFile::Other | LogFile::Empty) {
+            self.paired.insert(log.real.clone());
+        }
+        file.for_zip(name)
     }
 
     /// The name of a zip that the log belongs to.
     fn zip_beside(&mut self, log: &FoundFile, run: &mut Run) -> Option<String> {
-        log.locations().find_map(|path| {
-            let log = [file_name(path)];
-            let names = self.names_beside(path, run);
+        log.places.iter().find_map(|place| {
+            let log = [file_name(&place.path)];
+            let names = self.names_beside(&place.path, run);
             names
                 .zips
                 .iter()
@@ -455,12 +589,12 @@ fn list_names(folder: &Path, named: &HashSet<PathBuf>, run: &mut Run) -> Names {
             }
             if is_zip {
                 names.zips.push(name);
-            } else if is_link && !entry_path(&entry.path()).is_ok_and(|path| named.contains(&path))
-            {
-                names.unfollowed.push(name);
-            } else {
-                names.logs.push(name);
+                continue;
             }
+            if is_link && !entry_path(&entry.path()).is_ok_and(|path| named.contains(&path)) {
+                names.unfollowed.insert(name.clone());
+            }
+            names.logs.push(name);
         }
         Ok(())
     });
@@ -556,11 +690,18 @@ impl Run<'_> {
     }
 
     fn read_log(&mut self, log: io::Result<impl Read>, place: &str) -> LogFile {
-        let report =
-            log.and_then(|log| log::analyze(BufReader::with_capacity(LOG_BUFFER, log), false));
-        match report {
-            Ok(Some(report)) => LogFile::Log(Box::new(report)),
-            Ok(None) => LogFile::Other,
+        let file = log.and_then(|log| {
+            let mut log = BufReader::with_capacity(LOG_BUFFER, log);
+            if log.fill_buf()?.is_empty() {
+                return Ok(LogFile::Empty);
+            }
+            Ok(match log::analyze(log, false)? {
+                Some(report) => LogFile::Log(Box::new(report)),
+                None => LogFile::Other,
+            })
+        });
+        match file {
+            Ok(file) => file,
             Err(error) => {
                 self.error(place, error);
                 LogFile::Unreadable
@@ -610,6 +751,9 @@ impl Run<'_> {
             log = embedded.report;
             problem = problem.or(embedded.problem);
         }
+        // Without a directory, nobody can tell whether it is a capture.
+        let may_be_capture = zip.is_capture || zip.state == ZipState::Damaged;
+        problem = problem.filter(|problem| may_be_capture || !problem.may_be_unrelated());
         let Inside {
             children,
             holds_extracted,
@@ -618,7 +762,6 @@ impl Run<'_> {
             .unwrap_or_default();
 
         let mut diagnosis = diagnose(Some(&zip), log.as_ref());
-        // Without a directory, nobody can tell whether it is a capture.
         let plain = zip.state == ZipState::Intact && !zip.is_capture && log.is_none();
         if plain {
             diagnosis.conclusion = if children.is_empty() {
@@ -720,9 +863,11 @@ impl Run<'_> {
             .iter()
             .filter_map(|path| evidence_folder(path))
             .collect();
-        let holds_extracted = extracted
+        let captures: Vec<&str> = extracted
             .iter()
-            .any(|folder| !folder.is_empty() && evidence_folder(folder).is_none());
+            .copied()
+            .filter(|folder| !folder.is_empty() && evidence_folder(folder).is_none())
+            .collect();
 
         let mut members: Vec<Member> = contents
             .entries()
@@ -738,7 +883,7 @@ impl Run<'_> {
             .filter(|member| has_extension(member.path, "zip"))
             .collect();
 
-        // The Velociraptor logs, by folder.
+        // The names of the logs, by folder, and what each says.
         let mut names: HashMap<&str, Vec<String>> = HashMap::new();
         let mut logs: HashMap<&str, LogFile> = HashMap::new();
         for member in &members {
@@ -750,7 +895,12 @@ impl Run<'_> {
             let log_place = format!("{place}/{}", member.path);
             let log = contents.read(member.entry);
             let file = self.read_log(log, &log_place);
-            if !matches!(file, LogFile::Other) && logs.insert(member.path, file).is_some() {
+            let is_useless = |file: &LogFile| matches!(file, LogFile::Other | LogFile::Empty);
+            if is_useless(&file) && logs.contains_key(member.path) {
+                continue;
+            }
+            let earlier = logs.insert(member.path, file);
+            if earlier.is_some_and(|file| !is_useless(&file)) {
                 self.error(
                     &log_place,
                     "the zip holds several logs with this same name; an earlier one was not used",
@@ -783,6 +933,15 @@ impl Run<'_> {
             }
         }
         children.sort_by_key(|(path, _)| *path);
+        for folder in &captures {
+            if !EVIDENCE_FOLDERS
+                .iter()
+                .any(|name| evidence.contains(&format!("{folder}{name}")))
+            {
+                let folder = folder.trim_end_matches('/');
+                self.skip(&format!("{place}/{folder}"), EXTRACTED);
+            }
+        }
         for folder in evidence {
             // Every capture has its own evidence. That is only worth a line when
             // the zip turns out to hold other things to check.
@@ -792,7 +951,7 @@ impl Run<'_> {
         }
         Inside {
             children: children.into_iter().map(|(_, child)| child).collect(),
-            holds_extracted,
+            holds_extracted: !captures.is_empty(),
         }
     }
 
