@@ -327,8 +327,6 @@ fn extra_log_with_the_hash_of_a_zip_keeps_its_findings() {
     let full = with_line(&log_for(&good), FULL_DISK);
     let (matching, warned) = (log_for(&good), with_line(&log_for(&good), "odd error"));
     for (first, second, extra) in [
-        // The same-named log has no hash, so it stays.
-        (("C.log", NO_HASH), ("D.log", &*full), "D.log"),
         (("x.log", &*matching), ("y.log", &*full), "y.log"),
         (("x.log", &*matching), ("y.log", &*warned), "y.log"),
     ] {
@@ -341,15 +339,6 @@ fn extra_log_with_the_hash_of_a_zip_keeps_its_findings() {
             assert!(!log.log.as_ref().unwrap().findings.is_empty());
         }
     }
-    let files = [("C.zip", &*good), ("C.log", NO_HASH), ("D.log", &*full)];
-    let [named, _] = both_ways(&files, &["C.zip", "D.log"]);
-    assert_eq!(
-        verdicts(&named.captures),
-        [("C.zip", Pass), ("D.log", Warn)]
-    );
-    let diagnosis = &named.captures[1].diagnosis;
-    assert!(diagnosis.conclusion.contains("disk full"), "{diagnosis:?}");
-
     // One that adds nothing is only listed.
     let files = [
         ("C.zip", &*good),
@@ -367,10 +356,264 @@ fn extra_log_with_the_hash_of_a_zip_keeps_its_findings() {
 fn extra_log_in_a_bundle_keeps_its_findings() {
     let good = stored_zip(CAPTURE);
     let full = with_line(&log_for(&good), FULL_DISK);
-    let report = check_bundle(&[("C.zip", &good), ("C.log", NO_HASH), ("D.log", &full)]);
+    let report = check_bundle(&[
+        ("C.zip", &good),
+        ("C.log", &log_for(&good)),
+        ("D.log", &full),
+    ]);
     let children = &only(&report).children;
     assert_eq!(verdicts(children), [("C.zip", Pass), ("D.log", Warn)]);
     assert_says_other_log(&children[1], "C.zip");
+}
+
+/// A log of a collection that was cut off.
+const CUT_OFF: &[u8] = b"[INFO] 2026-01-01T00:00:00Z This is Velociraptor\n";
+
+#[test]
+fn log_with_the_same_hash_beats_a_same_named_one_without_any() {
+    let good = stored_zip(CAPTURE);
+    let mut damaged = good.clone();
+    let at = position(&damaged, b"quick brown");
+    damaged[at] ^= 1;
+    let cut = truncate(&good, 70);
+    for (zip, verdict) in [(&*good, Pass), (cut, Fail), (&damaged, Fail)] {
+        for (stale, is_kept) in [(NO_HASH, false), (CUT_OFF, true)] {
+            let right = log_for(zip);
+            let files = [("C.zip", zip), ("C.log", stale), ("D.log", &*right)];
+            let [named, folder] = both_ways(&files, &["C.zip", "D.log"]);
+            let bundle = check_bundle(&files);
+            for (captures, skipped) in [
+                (&named.captures, &named.skipped),
+                (&folder.captures, &folder.skipped),
+                (&bundle.captures[0].children, &bundle.skipped),
+            ] {
+                let capture = captures.last().unwrap();
+                assert_eq!(capture.diagnosis.verdict, verdict);
+                assert!(capture.log.as_ref().unwrap().container_hash.is_some());
+                if verdict == Fail {
+                    let conclusion = &capture.diagnosis.conclusion;
+                    assert!(
+                        conclusion.contains("matches the log's hash"),
+                        "{conclusion}"
+                    );
+                }
+                if is_kept {
+                    assert_eq!(captures.len(), 2);
+                    let conclusion = &captures[0].diagnosis.conclusion;
+                    assert!(
+                        conclusion.starts_with("This log was not used for `"),
+                        "{conclusion}"
+                    );
+                    assert!(!conclusion.contains("another run"), "{conclusion}");
+                } else {
+                    assert_eq!(captures.len(), 1);
+                    assert!(only_line(skipped).contains("C.log: not used for `"));
+                }
+            }
+        }
+    }
+
+    // What the log with the hash says is not lost.
+    let full = with_line(&log_for(&good), FULL_DISK);
+    let files = [("C.zip", &*good), ("C.log", NO_HASH), ("D.log", &*full)];
+    for report in both_ways(&files, &["C.zip", "D.log"]) {
+        let diagnosis = &only(&report).diagnosis;
+        assert_eq!(diagnosis.verdict, Warn);
+        assert!(diagnosis.conclusion.contains("disk full"), "{diagnosis:?}");
+    }
+}
+
+/// Whether a result anywhere in the report says that the disk was full.
+fn mentions_full_disk(captures: &[CaptureReport]) -> bool {
+    captures.iter().any(|capture| {
+        capture.log.as_ref().is_some_and(|log| log.out_of_space)
+            || mentions_full_disk(&capture.children)
+    })
+}
+
+#[test]
+fn logs_in_a_bundle_that_look_like_one_are_told_apart() {
+    let c = stored_zip(CAPTURE);
+    let d = deflated_zip(CAPTURE);
+    let (log_c, log_d) = (log_for(&c), log_for(&d));
+    let full = with_line(NO_HASH_TEXT, FULL_DISK);
+    let first = stored_zip(&[("C.zip", &c), ("x.log", &log_c)]);
+    let second = stored_zip(&[("D.zip", &d), ("D.log", &log_d), ("x.log", &full)]);
+    let good = stored_zip(&[("C.zip", &c), ("C.log", &log_c), ("x.log", NO_HASH)]);
+    let bad = stored_zip(&[("C.zip", &c), ("C.log", &log_c), ("x.log", &full)]);
+
+    // Zip writers refuse repeated names, so the second is renamed afterwards.
+    let mut repeated = stored_zip(&[("in.zip", &good), ("iN.zip", &bad)]);
+    common::replace(&mut repeated, b"iN.zip", b"in.zip");
+    let dir = tempfile::tempdir().unwrap();
+    for outer in [
+        stored_zip(&[("a/in.zip", &first), ("a\\in.zip", &second)]),
+        stored_zip(&[("in.zip", &first), ("in.zip/x.log", &full)]),
+        repeated,
+    ] {
+        let report = check(&[&write_file(dir.path(), "all.zip", &outer)]);
+        assert!(mentions_full_disk(&report.captures), "{report:#?}");
+        assert_eq!(report.captures[0].diagnosis.verdict, Warn);
+    }
+}
+
+/// A log without a hash, in the text format.
+const NO_HASH_TEXT: &[u8] =
+    b"[INFO] 2026-01-01T00:00:00Z This is Velociraptor\n[INFO] 2026-01-01T00:00:01Z Working\n";
+
+#[test]
+fn log_with_a_looser_name_is_not_said_to_match_no_zip() {
+    let good = stored_zip(CAPTURE);
+    let (right, other) = (log_for(&good), log_for(b"other zip"));
+    for name in ["C.zip.log", "C (1).log"] {
+        for lost in [&*other, CUT_OFF, NO_HASH] {
+            let files = [("C.zip", &*good), ("C.log", &*right), (name, lost)];
+            let bundle = check_bundle(&files);
+            let [named, folder] = both_ways(&files, &["C.zip", name]);
+            for captures in [
+                &named.captures,
+                &folder.captures,
+                &bundle.captures[0].children,
+            ] {
+                let log = captures.iter().find(|c| c.name.ends_with(name)).unwrap();
+                assert_eq!(log.diagnosis.verdict, Warn);
+                let conclusion = &log.diagnosis.conclusion;
+                assert!(
+                    conclusion.starts_with("This log was not used for `"),
+                    "{conclusion}"
+                );
+                let text = "C.zip`, which was checked with another log.";
+                assert!(conclusion.contains(text), "{conclusion}");
+            }
+        }
+    }
+    // The closest name can belong to a file that is no log.
+    let files = [("C.zip", &*good), ("C.log", b""), ("C.zip.log", CUT_OFF)];
+    let [_, folder] = both_ways(&files, &["C.zip"]);
+    let conclusion = &folder.captures[1].diagnosis.conclusion;
+    let text = "C.zip`, because another file has a closer name.";
+    assert!(conclusion.contains(text), "{conclusion}");
+}
+
+/// Everything a log can say about the zip with `hash`, with whether it must be
+/// seen: a log that is cut off, or that reports a full disk. `id` is stated as
+/// the output folder, to recognize the log in a report.
+fn log_variants(zip: &[u8], id: &str) -> Vec<(Vec<u8>, bool)> {
+    let text = |hash: Option<&[u8]>, full: bool| {
+        let mut log = match hash {
+            Some(zip) => log_for(zip),
+            None => CUT_OFF.to_vec(),
+        };
+        if full {
+            log = with_line(&log, FULL_DISK);
+        }
+        with_line(&log, &format!("Output Prefix : {id}"))
+    };
+    let json = |full: bool| {
+        let mut log = String::from_utf8(NO_HASH.to_vec()).unwrap();
+        for message in [&format!("Output Prefix : {id}"), FULL_DISK] {
+            if full || message != FULL_DISK {
+                log += &format!("{{\"level\":\"info\",\"msg\":\"{message}\"}}\n");
+            }
+        }
+        log.into_bytes()
+    };
+    vec![
+        (text(Some(zip), false), false),
+        (text(Some(zip), true), true),
+        (text(Some(b"other zip"), false), false),
+        (text(Some(b"other zip"), true), true),
+        (text(None, false), true),
+        (json(false), false),
+        (json(true), true),
+    ]
+}
+
+fn note_logs(captures: &[CaptureReport], ids: &mut Vec<String>) {
+    for capture in captures {
+        let log = capture.log.as_ref();
+        ids.extend(log.and_then(|log| log.output_prefix.clone()));
+        note_logs(&capture.children, ids);
+    }
+}
+
+/// Every log that is read ends up with a zip, as a result of its own, or as
+/// skipped with a reason, and what must be seen is neither skipped nor passed.
+#[test]
+fn every_log_is_accounted_for() {
+    let zip = stored_zip(CAPTURE);
+    let other_zip = deflated_zip(CAPTURE);
+    let extra_zips: [&[(&str, &[u8])]; 3] = [&[], &[("Z.zip", &zip)], &[("Z.zip", &other_zip)]];
+    let name_pairs = [
+        ("C.log", "D.log"),
+        ("C.log", "C.zip.log"),
+        ("D.log", "E.log"),
+        ("Z.log", "C (1).log"),
+    ];
+    let mut runs = 0;
+    for (first, first_matters) in log_variants(&zip, "first") {
+        for (second, second_matters) in log_variants(&zip, "second") {
+            for (names, extra) in name_pairs
+                .iter()
+                .flat_map(|names| extra_zips.iter().map(move |extra| (names, extra)))
+            {
+                let with = |logs: &[(&'static str, &[u8])]| -> Vec<u8> {
+                    let mut files = vec![("C.zip", &*zip)];
+                    files.extend_from_slice(extra);
+                    files.extend(logs.iter().copied());
+                    stored_zip(&files)
+                };
+                let dir = tempfile::tempdir().unwrap();
+                write_file(dir.path(), "C.zip", &zip);
+                for (name, data) in *extra {
+                    write_file(dir.path(), name, data);
+                }
+                let paths = [(names.0, &first), (names.1, &second)]
+                    .map(|(name, data)| write_file(dir.path(), name, data));
+                let all = dir.path().join("C.zip");
+                let named = check(&[&all, &paths[0], &paths[1]]);
+                let folder = check(&[dir.path()]);
+
+                let both = with(&[(names.0, &first), (names.1, &second)]);
+                let (one, two) = (with(&[(names.0, &first)]), with(&[(names.0, &second)]));
+                let slashes = stored_zip(&[("a/in.zip", &one), ("a\\in.zip", &two)]);
+                let mut repeated = stored_zip(&[("in.zip", &one), ("iN.zip", &two)]);
+                common::replace(&mut repeated, b"iN.zip", b"in.zip");
+                let nested = stored_zip(&[("in.zip", &one), ("in.zip/C.log", &second)]);
+                let bundles = tempfile::tempdir().unwrap();
+                let in_bundle =
+                    |data: &[u8]| check(&[&write_file(bundles.path(), "all.zip", data)]);
+
+                for (layout, report) in [
+                    ("named", named),
+                    ("folder", folder),
+                    ("bundle", in_bundle(&both)),
+                    ("slashes", in_bundle(&slashes)),
+                    ("repeated", in_bundle(&repeated)),
+                    ("nested", in_bundle(&nested)),
+                ] {
+                    runs += 1;
+                    let mut ids = Vec::new();
+                    note_logs(&report.captures, &mut ids);
+                    let logs = [("first", first_matters), ("second", second_matters)];
+                    let missing: Vec<_> = logs
+                        .iter()
+                        .filter(|(id, _)| !ids.iter().any(|found| found == id))
+                        .collect();
+                    let reasons = ["not used for `", "its hash matches `"];
+                    let skipped = report.skipped.iter();
+                    let skipped = skipped.filter(|s| reasons.iter().any(|r| s.contains(r)));
+                    let context = format!("{layout} {names:?} {report:#?}");
+                    assert_eq!(missing.len(), skipped.count(), "{context}");
+                    assert!(missing.iter().all(|(_, matters)| !matters), "{context}");
+                    let passes = report.errors.is_empty()
+                        && report.captures.iter().all(|c| c.diagnosis.verdict == Pass);
+                    assert!(!passes || !(first_matters || second_matters), "{context}");
+                }
+            }
+        }
+    }
+    assert_eq!(runs, 7 * 7 * 4 * 3 * 6);
 }
 
 #[test]
@@ -1481,13 +1724,42 @@ fn named_one_of_two_logs_for_a_zip_is_used() {
         assert_eq!(found, [("C.zip", Pass), ("D.log", Warn)]);
         assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     }
-    // Without a hash to decide, the named log comes first.
     fs::write(&beside_target, NO_HASH).unwrap();
     let report = check(&[&beside_target, &link]);
     assert_eq!(only(&report).diagnosis.verdict, Pass);
-    let skipped = only_line(&report.skipped);
-    let expected = format!("{}: its hash matches", beside_link.display());
-    assert!(skipped.contains(&expected), "{skipped}");
+    assert!(only_line(&report.skipped).contains("D.log: not used for `"));
+    // Without a hash to decide, the named log comes first.
+    fs::write(&beside_link, NO_HASH).unwrap();
+    let report = check(&[&beside_target, &link]);
+    assert_eq!(only(&report).diagnosis.verdict, Pass);
+    assert!(only_line(&report.skipped).contains("C.log: not used for `"));
+}
+
+#[cfg(unix)]
+#[test]
+fn useless_log_beside_another_name_of_a_zip_is_listed_with_the_reason() {
+    for (data, reason) in [
+        (&b""[..], "this log is empty"),
+        (b"something else\n", "this is not a Velociraptor log"),
+    ] {
+        for best in [CUT_OFF, b""] {
+            let (other, dir, _) = linked_zip();
+            write_file(dir.path(), "C.log", best);
+            let useless = write_file(other.path(), "D.log", data);
+            let report = check(&[&dir.path().join("C.zip")]);
+            assert_eq!(only(&report).diagnosis.verdict, Warn);
+            let skipped = only_line(&report.skipped);
+            assert!(skipped.ends_with(&format!("D.log: {reason}")), "{skipped}");
+            let report = check(&[&dir.path().join("C.zip"), &useless]);
+            let lines = [report.skipped, report.errors].concat();
+            assert!(!lines.is_empty());
+            assert!(
+                !lines.iter().any(|l| l.contains("another log")),
+                "{lines:?}"
+            );
+            assert!(lines.iter().any(|l| l.contains(reason)), "{lines:?}");
+        }
+    }
 }
 
 #[cfg(unix)]

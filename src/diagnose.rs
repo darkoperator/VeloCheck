@@ -443,8 +443,12 @@ pub(crate) enum ZipOfLog<'a> {
         one: bool,
         hashes: Hashes,
     },
-    /// The log lies beside another name of this zip, which has another log.
-    NotUsed(&'a str),
+    /// The log matches this zip by name, but another file was chosen. `has_log`
+    /// tells whether that was of use as a log.
+    NotUsed {
+        zip: &'a str,
+        has_log: bool,
+    },
     /// The log has the hash of this zip, which has another log.
     HashMatches(&'a str),
     /// The log has the name of this zip, but another log has the zip's hash.
@@ -471,9 +475,13 @@ pub(crate) fn without_zip(log: Option<&LogReport>, zip: ZipOfLog) -> Diagnosis {
             };
             (conclusion, GET_ITS_ZIP.to_string())
         }
-        ZipOfLog::NotUsed(zip) => (
+        ZipOfLog::NotUsed { zip, has_log: true } => (
             format!("This log was not used for `{zip}`, which was checked with another log."),
             REVIEW_LOG.to_string(),
+        ),
+        ZipOfLog::NotUsed { zip, .. } => (
+            format!("This log was not used for `{zip}`, because another file has a closer name."),
+            SAME_NAME.to_string(),
         ),
         ZipOfLog::HashMatches(zip) => (
             format!("Its hash matches `{zip}`, which was checked with another log."),
