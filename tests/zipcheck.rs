@@ -453,6 +453,18 @@ fn quick_mode_cannot_see_that_a_repeated_file_is_damaged() {
 }
 
 #[test]
+fn long_names_with_the_same_start_are_both_kept() {
+    let start = "a".repeat(400);
+    let names = [format!("{start}1"), format!("{start}2")];
+    let mut zip = stored_zip(&[(&names[0], b"damage"), (&names[1], b"damage")]);
+    replace(&mut zip, b"damage", b"DAMAGE");
+    let report = full(&zip);
+    let cut = format!("{}…", "a".repeat(300));
+    assert_eq!(only(&report).examples, [cut.clone(), cut]);
+    assert!(!only(&report).examples_dropped);
+}
+
+#[test]
 fn at_most_100_examples_are_kept_in_order() {
     let mut names: Vec<_> = (0..150).map(|n| format!("bad{n}.txt")).collect();
     names[0] = "é".repeat(400);
@@ -463,7 +475,8 @@ fn at_most_100_examples_are_kept_in_order() {
     let finding = only(&report);
     assert_eq!(finding.count, 150);
     assert_eq!(finding.examples.len(), 100);
-    assert_eq!(finding.examples[0], "é".repeat(300));
+    assert_eq!(finding.examples[0], format!("{}…", "é".repeat(300)));
+    assert!(finding.examples_dropped);
     assert_eq!(finding.examples[1..], names[1..100]);
 }
 

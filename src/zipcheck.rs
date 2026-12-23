@@ -13,7 +13,7 @@ use flate2::bufread::DeflateDecoder;
 use sha2::{Digest, Sha256};
 
 use crate::log::parse::clean;
-use crate::model::{Finding, Severity, ZipReport, ZipState};
+use crate::model::{Finding, Severity, Tally, ZipReport, ZipState};
 use crate::source::{Source, is_read_failure};
 
 /// Bytes read at a time when hashing, and decoded at a time from entries.
@@ -105,6 +105,7 @@ fn finding(severity: Severity, code: &'static str, title: &str) -> Finding {
         title: title.to_string(),
         count: 1,
         examples: Vec::new(),
+        examples_dropped: false,
     }
 }
 
@@ -425,26 +426,14 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from(u32_at(bytes, at)) | u64::from(u32_at(bytes, at + 4)) << 32
 }
 
-/// Counts entries that share a problem.
-struct Tally(Finding);
+fn add_name(tally: &mut Tally, name: &[u8]) {
+    tally.add(&clean(&String::from_utf8_lossy(name)));
+}
 
-impl Tally {
-    fn new(severity: Severity, code: &'static str, title: &str) -> Self {
-        Self(Finding {
-            count: 0,
-            ..finding(severity, code, title)
-        })
-    }
-
-    fn add(&mut self, name: &[u8]) {
-        self.0.count += 1;
-        self.0.add_example(&clean(&String::from_utf8_lossy(name)));
-    }
-
-    fn report(self, to: &mut Vec<Finding>) {
-        if self.0.count > 0 {
-            to.push(self.0);
-        }
+/// Adds a finding, if anything was counted.
+fn report(tally: Tally, to: &mut Vec<Finding>) {
+    if tally.finding.count > 0 {
+        to.push(tally.finding);
     }
 }
 
@@ -460,11 +449,11 @@ fn check_entries<'a>(
     let mut buffer = vec![0; READ_SIZE];
     for entry in &directory.entries {
         if !entry_is_good(reader, entry, directory.start, &mut buffer)? {
-            bad.add(&entry.name);
+            add_name(&mut bad, &entry.name);
             damaged.insert(&*entry.name);
         }
     }
-    bad.report(findings);
+    report(bad, findings);
     find_unverifiable(directory, findings);
     Ok(damaged)
 }
@@ -483,13 +472,13 @@ fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
     );
     for entry in &directory.entries {
         if entry.is_encrypted() {
-            encrypted.add(&entry.name);
+            add_name(&mut encrypted, &entry.name);
         } else if !matches!(entry.method, STORED | DEFLATE | DEFLATE64) {
-            unsupported.add(&entry.name);
+            add_name(&mut unsupported, &entry.name);
         }
     }
-    encrypted.report(findings);
-    unsupported.report(findings);
+    report(encrypted, findings);
+    report(unsupported, findings);
 }
 
 /// Whether nothing is wrong with the entry. For data that cannot be read, only
@@ -615,11 +604,11 @@ fn check_names(entries: &[Entry], damaged: &HashSet<&[u8]>, findings: &mut Vec<F
             } else {
                 &mut repeated
             };
-            tally.add(&entry.name);
+            add_name(tally, &entry.name);
         }
     }
-    split.report(findings);
-    repeated.report(findings);
+    report(split, findings);
+    report(repeated, findings);
 
     let has = |name: &str| copies.contains_key(name.as_bytes());
     if !has("collection_context.json") {

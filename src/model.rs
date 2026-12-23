@@ -1,5 +1,7 @@
 //! Types shared between the checks and the output.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,6 +21,8 @@ pub struct Finding {
     /// Distinct, in the order found, and at most [`MAX_EXAMPLES`]. `count` is
     /// the total.
     pub examples: Vec<String>,
+    /// Whether there were more distinct examples than are kept.
+    pub examples_dropped: bool,
 }
 
 /// Most examples kept for a finding.
@@ -26,16 +30,51 @@ pub const MAX_EXAMPLES: usize = 100;
 /// Longest example, in characters.
 const MAX_EXAMPLE_LENGTH: usize = 300;
 
-impl Finding {
-    /// Keeps the start of `text` as an example, unless it is known already or
-    /// there are enough.
-    pub(crate) fn add_example(&mut self, text: &str) {
-        if self.examples.len() < MAX_EXAMPLES {
-            let text = excerpt(text);
-            if !self.examples.iter().any(|known| known == text) {
-                self.examples.push(text.to_string());
-            }
+/// A finding whose occurrences are being counted.
+pub(crate) struct Tally {
+    pub finding: Finding,
+    /// Hashes of the examples before they were cut: long ones can differ only
+    /// after the part that is kept.
+    known: Vec<u64>,
+}
+
+impl Tally {
+    pub fn new(severity: Severity, code: &'static str, title: &str) -> Self {
+        Self {
+            finding: Finding {
+                severity,
+                code,
+                title: title.to_string(),
+                count: 0,
+                examples: Vec::new(),
+                examples_dropped: false,
+            },
+            known: Vec::new(),
         }
+    }
+
+    /// Counts an occurrence, and keeps the start of `text` as an example unless
+    /// it is known already or there are enough.
+    pub fn add(&mut self, text: &str) {
+        self.finding.count += 1;
+        // Once one was dropped, nothing about the examples can change.
+        if self.finding.examples_dropped {
+            return;
+        }
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.known.contains(&hash) {
+            return;
+        }
+        if self.known.len() == MAX_EXAMPLES {
+            self.finding.examples_dropped = true;
+            return;
+        }
+        self.known.push(hash);
+        let start = excerpt(text);
+        let cut = if start.len() < text.len() { "…" } else { "" };
+        self.finding.examples.push(format!("{start}{cut}"));
     }
 }
 

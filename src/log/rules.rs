@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet, RegexSetBuilder};
 
-use crate::model::{Finding, Severity, excerpt};
+use crate::model::{Finding, Severity, Tally, excerpt};
 
 /// Most `unrecognized` groups kept; later new messages are counted together.
 const MAX_GROUPS: usize = 1000;
@@ -46,22 +46,23 @@ const RULES: &[(&str, Severity, &str, &str)] = &[
         Severity::Warning, "artifact-error", "Part of an artifact failed inside Velociraptor"),
     (r"^yara: Failed to open ",
         Severity::Warning, "file-not-scanned", "A file could not be scanned"),
-    (r"Timeout Error|timed out",
-        Severity::Warning, "timeout", "A collection step timed out"),
-    (r"^token:.*Access is denied|^modules:.*Module32First|^vad: OpenProcess for pid .*: Access is denied",
-        Severity::Harmless, "protected-process", "Protected Windows process could not be read"),
-    (r"^Materialize of LET.*switch to tempfile backing",
-        Severity::Harmless, "tempfile-backing", "Large result set buffered in a temp file"),
+    // Before `timeout`, whose words a path in these messages can hold.
     (r"^Unable to open file /uploads/.*not a valid zip file",
         Severity::Harmless, "no-bundled-tools", "No bundled tools inside an uploaded file"),
-    (r"^Globber:.*(?:GetFileInformationByHandle.*GLOBALROOT|GLOBALROOT.*GetFileInformationByHandle)",
-        Severity::Harmless, "raw-disk-probe", "Raw disk device probe"),
     (r"^(?:yara: )?Directly scanning file .* failed, will use accessor",
         Severity::Harmless, "scan-retry", "File scanned again in another way"),
     (r"upload: Unable to open",
         Severity::Warning, "file-not-collected", "A file was not collected"),
     (r"^(?:\w+: )*Unable to open file ",
         Severity::Warning, "file-not-parsed", "A file could not be opened for parsing"),
+    (r"Timeout Error|timed out",
+        Severity::Warning, "timeout", "A collection step timed out"),
+    (r"^token:.*Access is denied|^modules:.*Module32First|^vad: OpenProcess for pid .*: Access is denied",
+        Severity::Harmless, "protected-process", "Protected Windows process could not be read"),
+    (r"^Materialize of LET.*switch to tempfile backing",
+        Severity::Harmless, "tempfile-backing", "Large result set buffered in a temp file"),
+    (r"^Globber:.*(?:GetFileInformationByHandle.*GLOBALROOT|GLOBALROOT.*GetFileInformationByHandle)",
+        Severity::Harmless, "raw-disk-probe", "Raw disk device probe"),
     (r"Corruption detected|Unable to parse",
         Severity::Warning, "corrupt-source", "Corrupt or unreadable source data"),
     (r"wmi:.*Invalid namespace",
@@ -96,7 +97,8 @@ pub(super) fn is_progress(message: &str) -> bool {
 fn is_missing_field(message: &str) -> bool {
     message
         .strip_prefix("Symbol ")
-        .is_some_and(|rest| rest.contains(" not found."))
+        .and_then(|rest| rest.split_once(' '))
+        .is_some_and(|(name, rest)| !name.is_empty() && rest.starts_with("not found."))
 }
 
 /// The severity, code and title for a cleaned message, or `None` if it is
@@ -122,7 +124,7 @@ pub fn classify(message: &str) -> Option<(Severity, &'static str, &'static str)>
 /// text without paths and digits.
 #[derive(Default)]
 pub(super) struct Findings {
-    list: Vec<Finding>,
+    list: Vec<Tally>,
     known: HashMap<&'static str, usize>,
     unrecognized: HashMap<String, usize>,
     overflow: Option<usize>,
@@ -160,22 +162,15 @@ impl Findings {
             }
         };
         if index == next {
-            self.list.push(Finding {
-                severity,
-                code,
-                title: title.to_string(),
-                count: 0,
-                examples: Vec::new(),
-            });
+            self.list.push(Tally::new(severity, code, title));
         }
-        self.list[index].count += 1;
-        self.list[index].add_example(message);
+        self.list[index].add(message);
     }
 
     /// The findings, worst first and then most frequent.
-    pub(super) fn into_sorted(mut self) -> Vec<Finding> {
-        self.list
-            .sort_by_key(|finding| Reverse((finding.severity, finding.count)));
-        self.list
+    pub(super) fn into_sorted(self) -> Vec<Finding> {
+        let mut findings: Vec<_> = self.list.into_iter().map(|tally| tally.finding).collect();
+        findings.sort_by_key(|finding| Reverse((finding.severity, finding.count)));
+        findings
     }
 }

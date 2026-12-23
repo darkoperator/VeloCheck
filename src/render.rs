@@ -125,26 +125,30 @@ impl Printer<'_> {
     }
 
     fn findings(&mut self, capture: &CaptureReport, indent: usize) -> io::Result<()> {
+        // With each, what it counts, if that is not what its title says.
         let zip = capture.zip.iter().flat_map(|zip| &zip.findings);
         let log = capture.log.iter().flat_map(|log| &log.findings);
-        let mut findings: Vec<&Finding> = zip.chain(log).collect();
-        findings.sort_by_key(|finding| Reverse(finding.severity));
-        let (harmless, others): (Vec<&Finding>, Vec<&Finding>) = findings
+        let mut findings: Vec<(&Finding, Option<&str>)> = zip
+            .map(|finding| (finding, None))
+            .chain(log.map(|finding| (finding, Some("message"))))
+            .collect();
+        findings.sort_by_key(|(finding, _)| Reverse(finding.severity));
+        let (harmless, others): (Vec<_>, Vec<_>) = findings
             .into_iter()
-            .partition(|finding| finding.severity == Severity::Harmless);
+            .partition(|(finding, _)| finding.severity == Severity::Harmless);
 
-        for finding in others {
-            self.finding(indent, finding)?;
+        for (finding, counted) in others {
+            self.finding(indent, finding, counted)?;
         }
         for fact in capture.log.iter().flat_map(facts) {
             self.line(indent, "INFO", CYAN, PLAIN, &fact)?;
         }
         if self.verbose {
-            for finding in harmless {
-                self.finding(indent, finding)?;
+            for (finding, counted) in harmless {
+                self.finding(indent, finding, counted)?;
             }
         } else if !harmless.is_empty() {
-            let hidden = harmless.iter().map(|finding| finding.count).sum();
+            let hidden = harmless.iter().map(|(finding, _)| finding.count).sum();
             let messages = plural(hidden, "message");
             writeln!(
                 self.out,
@@ -156,8 +160,13 @@ impl Printer<'_> {
     }
 
     /// The title, then its examples. A single example of a message goes on the
-    /// title's line if both fit.
-    fn finding(&mut self, indent: usize, finding: &Finding) -> io::Result<()> {
+    /// title's line if both fit. `counted` names what the count is of.
+    fn finding(
+        &mut self,
+        indent: usize,
+        finding: &Finding,
+        counted: Option<&str>,
+    ) -> io::Result<()> {
         let (label, style, body) = match finding.severity {
             Severity::Critical => ("CRITICAL", RED, PLAIN),
             Severity::Warning => ("WARNING", YELLOW, PLAIN),
@@ -197,11 +206,12 @@ impl Printer<'_> {
         }
 
         let more_stored = examples.len() > shown.len();
-        let more_found =
-            finding.examples.len() == MAX_EXAMPLES && finding.count > MAX_EXAMPLES as u64;
-        if more_stored || more_found {
+        if more_stored || finding.examples_dropped {
             let left = finding.count.saturating_sub(shown.len() as u64);
-            let mut more = format!("... and {left} more");
+            let mut more = match counted {
+                Some(noun) => format!("... and {}", plural(left, &format!("more {noun}"))),
+                None => format!("... and {left} more"),
+            };
             if more_stored {
                 more += &format!(" (--verbose shows up to {MAX_EXAMPLES})");
             }
@@ -283,9 +293,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 fn distinct_examples(finding: &Finding) -> Vec<String> {
     let mut examples = Vec::new();
     for example in &finding.examples {
-        let example = clean(path_in_message(finding.code, example).unwrap_or(example));
-        if !examples.contains(&example) {
-            examples.push(example);
+        let path = path_in_message(finding.code, example).map(clean);
+        // Other examples are distinct already, even if they were cut alike.
+        if path.as_ref().is_none_or(|path| !examples.contains(path)) {
+            examples.push(path.unwrap_or_else(|| clean(example)));
         }
     }
     examples

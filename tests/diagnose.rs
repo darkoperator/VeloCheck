@@ -78,6 +78,7 @@ fn finding(severity: Severity, code: &'static str) -> Finding {
         title: format!("Title of {code}"),
         count: 1,
         examples: Vec::new(),
+        examples_dropped: false,
     }
 }
 
@@ -523,11 +524,7 @@ fn split_file_with_equal_hash_was_a_failed_write() {
 
 #[test]
 fn split_file_without_a_hash_to_compare_does_not_mention_one() {
-    for log in [
-        None,
-        Some(log(Unknown, None)),
-        Some(log(StoppedEarly, None)),
-    ] {
+    for log in [None, Some(log(Unknown, None)), Some(log(Complete, None))] {
         let d = check(Some(&split()), log.as_ref(), Fail);
         assert_eq!(
             d.conclusion,
@@ -575,12 +572,7 @@ fn bad_entries_with_equal_hash_were_a_failed_write() {
 
 #[test]
 fn bad_entries_of_unknown_origin_ask_for_the_log_or_a_fresh_copy() {
-    for log in [
-        None,
-        Some(log(Unknown, None)),
-        Some(log(StoppedEarly, None)),
-        Some(log(Complete, None)),
-    ] {
+    for log in [None, Some(log(Unknown, None)), Some(log(Complete, None))] {
         let d = check(Some(&bad_entries(2, &[])), log.as_ref(), Fail);
         assert_eq!(
             d.conclusion,
@@ -591,6 +583,41 @@ fn bad_entries_of_unknown_origin_ask_for_the_log_or_a_fresh_copy() {
         advises(&d, "fresh copy");
         never_advises(&d, "--tempdir");
     }
+}
+
+#[test]
+fn a_log_that_stopped_early_is_named_beside_damaged_entries() {
+    let incomplete = "Also, the log is incomplete: it stops before the collection finished, so later artifacts may be missing.";
+    let get_log = "Get the complete `.log` from the endpoint. If it also stops before the end, re-collect everything, not only the listed files.";
+    for (zip, hash, cause) in [
+        (split(), None, FAILED_WRITE),
+        (bad_entries(2, &[]), Some(HASH), COPYING_WILL_NOT_HELP),
+        (bad_entries(2, &[]), None, NOT_KNOWN_WHEN),
+        (
+            bad_entries(2, &[]),
+            Some(OTHER_HASH),
+            "It was likely damaged after collection.",
+        ),
+    ] {
+        let d = check(Some(&zip), Some(&log(StoppedEarly, hash)), Fail);
+        assert!(
+            d.conclusion.ends_with(&format!("{cause} {incomplete}")),
+            "{d:?}"
+        );
+        assert!(!d.conclusion.contains("The collection finished"), "{d:?}");
+        assert_eq!(d.actions.last().unwrap(), get_log);
+        assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+    }
+
+    // A cause that the log states is still named.
+    let crashed = with(log(StoppedEarly, None), Severity::Critical, "crash");
+    let d = check(Some(&split()), Some(&crashed), Fail);
+    says(&d, "Title of crash");
+    says(&d, incomplete);
+    advises(&d, get_log);
+
+    let d = check(Some(&split()), Some(&log(Complete, None)), Fail);
+    assert!(!d.conclusion.contains("incomplete"), "{d:?}");
 }
 
 #[test]

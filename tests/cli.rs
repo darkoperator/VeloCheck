@@ -329,6 +329,7 @@ fn report_of(text: &str) -> RunReport {
         title: format!("title {text}"),
         count: 1,
         examples: vec![format!("example {text}")],
+        examples_dropped: false,
     };
     let zip = ZipReport {
         state: ZipState::Damaged,
@@ -374,27 +375,39 @@ fn rendered(report: &RunReport) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// The lines printed for a log finding, without styles or indentation. The
-/// first is its title.
-fn finding_lines(
-    code: &'static str,
-    count: u64,
-    examples: &[String],
-    verbose: bool,
-) -> Vec<String> {
-    let mut report = report_of("x");
-    let capture = &mut report.captures[0];
-    capture.zip = None;
-    let log = capture.log.as_mut().unwrap();
-    log.findings = vec![Finding {
+fn finding_of(code: &'static str, count: u64, examples: &[String]) -> Finding {
+    Finding {
         severity: Severity::Warning,
         code,
         title: "Title".to_string(),
         count,
         examples: examples.to_vec(),
-    }];
+        examples_dropped: false,
+    }
+}
+
+/// The lines printed for a log finding, without styles or indentation. The
+/// first is its title.
+fn log_lines(finding: Finding, verbose: bool) -> Vec<String> {
+    let mut report = report_of("x");
+    let capture = &mut report.captures[0];
+    capture.zip = None;
+    capture.log.as_mut().unwrap().findings = vec![finding];
+    warning_lines(&report, verbose)
+}
+
+/// The same for a zip finding.
+fn zip_lines(finding: Finding, verbose: bool) -> Vec<String> {
+    let mut report = report_of("x");
+    let capture = &mut report.captures[0];
+    capture.zip.as_mut().unwrap().findings = vec![finding];
+    capture.log.as_mut().unwrap().findings.clear();
+    warning_lines(&report, verbose)
+}
+
+fn warning_lines(report: &RunReport, verbose: bool) -> Vec<String> {
     let mut out = Vec::new();
-    render::text(&report, verbose, 100, &mut out).unwrap();
+    render::text(report, verbose, 100, &mut out).unwrap();
     let out = anstream::adapter::strip_bytes(&out).into_vec();
     let out = String::from_utf8(out).unwrap();
     out.lines()
@@ -405,58 +418,81 @@ fn finding_lines(
         .collect()
 }
 
-const LISTED_CODES: [&str; 6] = [
-    "bad-entry",
-    "split-file",
-    "duplicate-names",
-    "file-not-collected",
-    "file-not-parsed",
-    "file-not-scanned",
-];
+const ZIP_CODES: [&str; 3] = ["bad-entry", "split-file", "duplicate-names"];
+const LOG_CODES: [&str; 3] = ["file-not-collected", "file-not-parsed", "file-not-scanned"];
 
 #[test]
 fn files_to_review_are_listed() {
     let files: Vec<_> = (0..12).map(|n| format!("file {n}")).collect();
-    for code in LISTED_CODES {
-        let lines = finding_lines(code, 12, &files, false);
-        assert_eq!(lines[0], "WARNING   Title (x12)");
-        assert_eq!(lines[1..11], files[..10], "{code}");
-        assert_eq!(lines[11..], ["... and 2 more (--verbose shows up to 100)"]);
-
-        let lines = finding_lines(code, 12, &files, true);
-        assert_eq!(lines[1..], files, "{code}");
+    let assert_listed = |lines: fn(Finding, bool) -> Vec<String>, code, more: &str| {
+        let finding = finding_of(code, 12, &files);
+        let short = lines(finding.clone(), false);
+        assert_eq!(short[0], "WARNING   Title (x12)");
+        assert_eq!(short[1..11], files[..10], "{code}");
+        assert_eq!(short[11..], [more]);
+        assert_eq!(lines(finding, true)[1..], files, "{code}");
+    };
+    for code in ZIP_CODES {
+        assert_listed(
+            zip_lines,
+            code,
+            "... and 2 more (--verbose shows up to 100)",
+        );
+    }
+    for code in LOG_CODES {
+        let more = "... and 2 more messages (--verbose shows up to 100)";
+        assert_listed(log_lines, code, more);
     }
 }
 
 #[test]
 fn files_beyond_the_stored_examples_are_counted() {
     let files: Vec<_> = (0..100).map(|n| format!("file {n}")).collect();
-    let lines = finding_lines("bad-entry", 150, &files, false);
-    assert_eq!(
-        lines.last().unwrap(),
-        "... and 140 more (--verbose shows up to 100)"
-    );
-    let lines = finding_lines("bad-entry", 150, &files, true);
+    let mut finding = finding_of("bad-entry", 150, &files);
+    // The other 50 only repeat names that are listed.
+    assert_eq!(zip_lines(finding.clone(), true)[1..], files);
+
+    finding.examples_dropped = true;
+    let lines = zip_lines(finding.clone(), false);
+    let more = "... and 140 more (--verbose shows up to 100)";
+    assert_eq!(lines.last().unwrap(), more);
+    let lines = zip_lines(finding.clone(), true);
     assert_eq!(lines[1..101], files);
     assert_eq!(lines[101..], ["... and 50 more"]);
+
+    finding.count = 101;
+    let lines = log_lines(finding, true);
+    assert_eq!(lines[101..], ["... and 1 more message"]);
 }
 
 #[test]
 fn other_findings_show_one_example() {
     let messages = ["first".to_string(), "second".to_string()];
-    let lines = finding_lines("timeout", 7, &messages, false);
+    let finding = finding_of("timeout", 7, &messages);
     assert_eq!(
-        lines,
+        log_lines(finding.clone(), false),
         [
             "WARNING   Title (x7)   e.g. first",
-            "... and 6 more (--verbose shows up to 100)"
+            "... and 6 more messages (--verbose shows up to 100)"
         ]
     );
-    let lines = finding_lines("timeout", 7, &messages, true);
-    assert_eq!(lines, ["WARNING   Title (x7)", "first", "second"]);
+    assert_eq!(
+        log_lines(finding, true),
+        ["WARNING   Title (x7)", "first", "second"]
+    );
     // Repeats of the same message leave nothing out.
-    let lines = finding_lines("timeout", 7, &messages[..1], false);
-    assert_eq!(lines, ["WARNING   Title (x7)   e.g. first"]);
+    let repeated = finding_of("timeout", 7, &messages[..1]);
+    assert_eq!(
+        log_lines(repeated, false),
+        ["WARNING   Title (x7)   e.g. first"]
+    );
+}
+
+#[test]
+fn different_names_that_were_cut_alike_are_all_listed() {
+    let cut = "a…".to_string();
+    let lines = zip_lines(finding_of("bad-entry", 2, &[cut.clone(), cut]), false);
+    assert_eq!(lines, ["WARNING   Title (x2)", "a…", "a…"]);
 }
 
 #[test]
@@ -483,7 +519,7 @@ fn only_the_path_is_shown_when_it_is_certain() {
             r"C:\a\b.dll",
         ),
     ] {
-        let lines = finding_lines(code, 1, &[message.to_string()], false);
+        let lines = log_lines(finding_of(code, 1, &[message.to_string()]), false);
         assert_eq!(lines, ["WARNING   Title", shown], "{message}");
     }
     for (code, message) in [
@@ -498,7 +534,7 @@ fn only_the_path_is_shown_when_it_is_certain() {
         // Not a message, so nothing is cut from it.
         ("bad-entry", r"Unable to open C:\a: b"),
     ] {
-        let lines = finding_lines(code, 1, &[message.to_string()], false);
+        let lines = log_lines(finding_of(code, 1, &[message.to_string()]), false);
         assert_eq!(lines, ["WARNING   Title", message]);
     }
 }
@@ -509,7 +545,7 @@ fn a_file_with_two_messages_is_listed_once() {
         r"Unable to open file C:\a.dat: Access is denied.".to_string(),
         r"parse_ese: Unable to open file C:\a.dat: Access is denied.".to_string(),
     ];
-    let lines = finding_lines("file-not-parsed", 2, &messages, false);
+    let lines = log_lines(finding_of("file-not-parsed", 2, &messages), false);
     assert_eq!(lines, ["WARNING   Title (x2)", r"C:\a.dat"]);
 }
 

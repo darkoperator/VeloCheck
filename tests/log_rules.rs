@@ -288,8 +288,9 @@ fn findings_are_worst_first_then_most_frequent() {
 fn long_example_is_cut_on_a_char_boundary() {
     let message = format!("failed {}", "é".repeat(1000));
     let example = text(&[&message]).findings[0].examples[0].clone();
-    assert_eq!(example.chars().count(), 300);
-    assert!(message.starts_with(&example));
+    let start = example.strip_suffix('…').unwrap();
+    assert_eq!(start.chars().count(), 300);
+    assert!(message.starts_with(start));
 }
 
 #[test]
@@ -452,6 +453,14 @@ fn missing_fields_are_one_finding() {
     // Only at the start of a message.
     assert_eq!(classify("x: Symbol a not found. Current Scope is []"), None);
     assert_eq!(classify("Symbol server found. Current Scope is []"), None);
+    // The name is one word, or this is another message.
+    assert_eq!(classify("Symbol table for a.dll not found."), None);
+    assert_eq!(classify("Symbol  not found."), None);
+    assert_class(
+        "Symbol server failed: a.pdb not found.",
+        Warning,
+        "unrecognized",
+    );
 }
 
 #[test]
@@ -485,6 +494,7 @@ fn scan_retry() {
     for message in [
         r"Directly scanning file C:\a\b.dll failed, will use accessor",
         r"yara: Directly scanning file C:\a\b.dll failed, will use accessor",
+        r"Directly scanning file C:\timed out\a.dll failed, will use accessor",
     ] {
         assert_class(message, Harmless, "scan-retry");
     }
@@ -495,6 +505,7 @@ fn file_not_parsed() {
     for message in [
         r"Unable to open file C:\a\b.dat: The system cannot find the file specified.",
         r"parse_ese: Unable to open file C:\a\b.dat: Access is denied.",
+        r"Unable to open file C:\timed out\b.dat: Access is denied.",
         r"srum_lookup_id: ReadCatalog: Unable to open file C:\a\b.dat: Access is denied.",
         r"Unable to open file C:\uploads\inventory.csv: zip: not a valid zip file",
     ] {
@@ -531,4 +542,22 @@ fn a_path_cannot_make_a_new_rule_match() {
     ] {
         assert_class(message, Warning, code);
     }
+}
+
+#[test]
+fn dropped_examples_are_noted() {
+    let messages: Vec<_> = (0..101).map(|n| format!("plugin {n} failed")).collect();
+    let mut messages: Vec<_> = messages.iter().map(String::as_str).collect();
+    let last = messages.pop().unwrap();
+    // Repeats of kept examples drop nothing.
+    messages.extend_from_within(..);
+    let report = text(&messages);
+    assert_eq!(report.findings[0].count, 200);
+    assert_eq!(report.findings[0].examples.len(), 100);
+    assert!(!report.findings[0].examples_dropped);
+
+    messages.push(last);
+    let report = text(&messages);
+    assert_eq!(report.findings[0].examples.len(), 100);
+    assert!(report.findings[0].examples_dropped);
 }

@@ -202,6 +202,10 @@ fn damaged_entries(
                 }
             }
         }
+        if log.completion == Completion::StoppedEarly {
+            conclusion += " Also, the log is incomplete: it stops before the collection finished, so later artifacts may be missing.";
+            actions.push("Get the complete `.log` from the endpoint. If it also stops before the end, re-collect everything, not only the listed files.".to_string());
+        }
     }
     (conclusion, actions)
 }
@@ -227,8 +231,15 @@ fn damaged_count(zip: &ZipReport, bad: &Finding) -> String {
 }
 
 fn damaged_after_collection(log: &LogReport) -> (String, Vec<String>) {
+    let start = if log.completion == Completion::StoppedEarly {
+        "The zip"
+    } else {
+        "The collection finished, but the zip"
+    };
     (
-        "The collection finished, but the zip is damaged and no longer matches the log. It was likely damaged after collection.".to_string(),
+        format!(
+            "{start} is damaged and no longer matches the log. It was likely damaged after collection."
+        ),
         vec![re_copy(log)],
     )
 }
