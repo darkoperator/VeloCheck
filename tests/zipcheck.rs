@@ -596,8 +596,26 @@ fn missing_member() {
 fn empty_file() {
     let report = full(b"");
     assert_eq!(report.state, ZipState::Damaged);
-    assert_eq!(only(&report).code, "truncated");
+    assert_eq!(only(&report).code, "not-a-zip");
+    assert_eq!(only(&report).severity, Severity::Critical);
+    assert_eq!(only(&report).title, "The file is empty");
     assert_eq!(report.sha256, sha256(b""));
+}
+
+#[test]
+fn file_that_does_not_start_like_a_zip() {
+    for bytes in [&b"<!DOCTYPE html><title>Sign in</title>"[..], b"P"] {
+        let report = full(bytes);
+        assert_eq!(report.state, ZipState::Damaged);
+        assert_eq!(only(&report).code, "not-a-zip");
+        assert_eq!(only(&report).severity, Severity::Critical);
+        assert_eq!(only(&report).title, "The file does not start like a zip");
+        assert_eq!(report.sha256, sha256(bytes));
+    }
+    // A readable directory proves that it is a zip, whatever comes first.
+    let mut zip = stored_zip(CAPTURE);
+    zip[0] = 0;
+    assert_eq!(codes(&full(&zip)), ["bad-entry"]);
 }
 
 #[test]

@@ -243,11 +243,15 @@ impl Contents {
 fn open_directory(src: &Source, findings: &mut Vec<Finding>) -> io::Result<Option<Directory>> {
     let mut reader = BufReader::with_capacity(SMALL_BUFFER, src.open()?);
     let Some(end) = find_end_record(&mut reader, src.len)? else {
-        findings.push(finding(
-            Severity::Critical,
-            "truncated",
-            "The end of the zip is missing or damaged",
-        ));
+        let mut start = Vec::new();
+        reader.seek(SeekFrom::Start(0))?;
+        reader.take(2).read_to_end(&mut start)?;
+        let (code, title) = match &*start {
+            b"PK" => ("truncated", "The end of the zip is missing or damaged"),
+            b"" => ("not-a-zip", "The file is empty"),
+            _ => ("not-a-zip", "The file does not start like a zip"),
+        };
+        findings.push(finding(Severity::Critical, code, title));
         return Ok(None);
     };
     let directory = read_directory(&mut reader, &end)?;

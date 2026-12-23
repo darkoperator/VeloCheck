@@ -775,3 +775,45 @@ fn overlapping_entries_are_not_blamed_on_the_disk() {
         assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
     }
 }
+
+#[test]
+fn a_file_that_is_not_a_zip_is_not_blamed_on_the_disk() {
+    let zip = zip_with(Damaged, &["not-a-zip"]);
+    let empty = ZipReport {
+        size: 0,
+        ..zip.clone()
+    };
+    let again = "Download or copy the zip again, then run this check on the new file.";
+    for (zip, says) in [
+        (&zip, "This file does not look like a zip."),
+        (&empty, "This file is empty."),
+    ] {
+        for log in [None, Some(log(Complete, Some(OTHER_HASH)))] {
+            let d = check(Some(zip), log.as_ref(), Fail);
+            assert_eq!(d.conclusion, says);
+            assert_eq!(d.actions, [again]);
+        }
+        // What the log states is a fact, but it need not explain the file.
+        let d = check(Some(zip), Some(&log(StoppedEarly, None)), Fail);
+        assert_eq!(
+            d.conclusion,
+            format!("{says} Also, the log is incomplete: it stops before the collection finished.")
+        );
+        assert_eq!(
+            d.actions,
+            [
+                again,
+                "If the endpoint's copy has the same hash as this file, re-collect."
+            ]
+        );
+        let d = check(Some(zip), Some(&full_disk(log(StoppedEarly, None))), Fail);
+        assert!(d.conclusion.starts_with(says), "{d:?}");
+        assert!(
+            d.conclusion.contains("Also, the log says disk full"),
+            "{d:?}"
+        );
+        assert_eq!(d.actions[0], again);
+        assert!(d.actions[1].starts_with(IF_SAME_HASH), "{d:?}");
+        assert_eq!(d.actions.len(), 2, "{d:?}");
+    }
+}

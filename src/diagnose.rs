@@ -21,6 +21,8 @@ pub(crate) const RE_COLLECT_COMMAND: &str =
     r"`Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\`";
 const COMMAND_NOTE: &str = "E: is an example. The zip is written to the output folder, so changing only the temp folder may not help.";
 const HASH_NOT_COMPARED: &str = "The hash was not compared in this quick check.";
+const COPY_WILL_NOT_HELP: &str = "It matches the log's hash, so copying it again will not help.";
+const RE_COLLECT: &str = "Re-collect, then run this check on the new capture.";
 const STOPPED_CAUSES: &str = "a full disk, a removed drive, or a stopped process";
 
 /// Something wrong that does not by itself mean the zip is damaged.
@@ -111,6 +113,7 @@ fn partial(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
 /// The first cause that applies wins, from the surest to the least sure.
 fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     let (mut conclusion, actions) = match log {
+        _ if has(zip, "not-a-zip") => not_a_zip(zip, log),
         _ if has(zip, OVERLAPPING_ENTRIES) => overlapping(zip, log),
         _ if let Some(bad) = bad_entries(zip) => damaged_entries(zip, bad, log),
         Some(log) if changed_after_logged(zip, log) => {
@@ -151,12 +154,41 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     }
 }
 
+/// Explains a file that is empty or something else, such as a saved web page.
+/// Neither shows that a disk was full.
+fn not_a_zip(zip: &ZipReport, log: Option<&LogReport>) -> (String, Vec<String>) {
+    let mut conclusion = match zip.size {
+        0 => "This file is empty.".to_string(),
+        _ => "This file does not look like a zip.".to_string(),
+    };
+    if let Some(log) = log.filter(|log| hashes_match(zip, log) == Some(true)) {
+        conclusion += &format!(" {COPY_WILL_NOT_HELP}{}", also_stated(log));
+        return (conclusion, vec![RE_COLLECT.to_string()]);
+    }
+    let mut actions =
+        vec!["Download or copy the zip again, then run this check on the new file.".to_string()];
+    if let Some(log) = log {
+        conclusion += &also_stated(log);
+        actions.extend(re_collect_if_same(log));
+        if log.completion == Completion::StoppedEarly {
+            conclusion += " Also, the log is incomplete: it stops before the collection finished.";
+            if actions.len() == 1 {
+                actions.push(
+                    "If the endpoint's copy has the same hash as this file, re-collect."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    (conclusion, actions)
+}
+
 /// Explains a zip whose contents could not be checked at all.
 fn overlapping(zip: &ZipReport, log: Option<&LogReport>) -> (String, Vec<String>) {
     let mut conclusion = "Entries in the zip overlap, so its contents were not checked. The zip is damaged, or was made to mislead or overload tools.".to_string();
     let next = if log.is_some_and(|log| hashes_match(zip, log) == Some(true)) {
-        conclusion += " It matches the log's hash, so copying it again will not help.";
-        "Re-collect, then run this check on the new capture."
+        conclusion += &format!(" {COPY_WILL_NOT_HELP}");
+        RE_COLLECT
     } else {
         "Copy it again from the endpoint, then run this check on the new copy."
     };
@@ -454,7 +486,7 @@ fn critical(log: &LogReport) -> Option<Problem> {
         actions.push(if memory {
             "After re-collecting, run this check on the new capture.".to_string()
         } else {
-            "Re-collect, then run this check on the new capture.".to_string()
+            RE_COLLECT.to_string()
         });
     }
     (!clauses.is_empty()).then(|| Problem {

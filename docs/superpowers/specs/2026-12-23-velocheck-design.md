@@ -49,8 +49,8 @@ Exit codes: 0 all passed, 1 warnings or partly verified, 2 any failed,
 
 ## Zip checks
 
-1. Structure: is the end-of-archive directory present and readable? Zip64 must
-   work. Captures over 20 GB are normal.
+1. Structure: is the end-of-archive directory present and readable? If not, a
+   file that does not start with `PK` is reported as `not-a-zip`. Zip64 must work. Captures over 20 GB are normal.
 2. SHA-256 of the file against `Container hash` in the external log.
 3. Read every entry and verify its CRC and size. Entries that overlap are damage
    (`overlapping-entries`), and then nothing in the zip is read: a tiny file could
@@ -120,6 +120,7 @@ never write one use their own completion message.
 | Damaged files, directory readable; not split, no hash to compare | Any | Not known whether during collection or copying | Ask for the `.log` or a fresh copy |
 | Damaged | Stops early | Collection interrupted: likely full disk, removed drive or killed process | Re-collect to a drive with more space |
 | Damaged | States out of space; no hash to compare, equal hash, or stops early | Disk full (confirmed) | Re-collect with new output and temp folders |
+| Not a zip: empty, or does not start with `PK` | Any | The file is empty, or does not look like a zip; not a claim about the disk | Download or copy it again |
 | Entries overlap | Any | Damaged, or made to mislead tools; contents not checked | Do not extract it; copy it again, or re-collect if the hash matches |
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
 | Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
