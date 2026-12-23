@@ -26,7 +26,7 @@ struct Problem {
 
 pub fn diagnose(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Diagnosis {
     let Some(zip) = zip else {
-        return without_zip(log);
+        return without_zip(log, None);
     };
     match zip.state {
         ZipState::Intact => intact(zip, log),
@@ -155,9 +155,20 @@ fn stated_cause(problem: Problem) -> (String, Vec<String>) {
     (conclusion, problem.actions)
 }
 
-fn without_zip(log: Option<&LogReport>) -> Diagnosis {
-    let mut conclusion = "There is no zip, so no collected files were checked.".to_string();
-    let mut todo = vec!["Get the capture zip and run this check again.".to_string()];
+/// Diagnoses a log alone. `beside` names a zip that lies beside the log but was
+/// not checked.
+pub(crate) fn without_zip(log: Option<&LogReport>, beside: Option<&str>) -> Diagnosis {
+    let (mut conclusion, action) = match beside {
+        Some(zip) => (
+            format!("The zip `{zip}` is beside this log but was not checked."),
+            format!("Run VeloCheck on `{zip}`."),
+        ),
+        None => (
+            "There is no zip, so no collected files were checked.".to_string(),
+            "Get the capture zip and run this check again.".to_string(),
+        ),
+    };
+    let mut todo = vec![action];
     if let Some(log) = log {
         conclusion += if log.out_of_space {
             " The log says disk full: the collection ran out of space."

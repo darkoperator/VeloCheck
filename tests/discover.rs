@@ -713,3 +713,107 @@ fn inputs_unchanged() {
     assert_eq!(check(&[dir.path()]).captures.len(), 2);
     assert_eq!(snapshot(dir.path()), before);
 }
+
+const ORIGINAL_ACTION: &str = "Ask for the original capture zip and its `.log`. Copies of an extracted capture cannot be checked against the collector's hash.";
+
+#[test]
+fn zip_of_an_extracted_capture_warns() {
+    let entries: Vec<(String, &[u8])> = CAPTURE
+        .iter()
+        .map(|&(name, data)| (format!("X/{name}"), data))
+        .collect();
+    let entries: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    let report = check_bundle(&entries);
+    let capture = only(&report);
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact, but it holds an extracted capture whose log was not checked."
+    );
+    assert_eq!(capture.diagnosis.actions, [ORIGINAL_ACTION]);
+    assert!(only_line(&report.skipped).contains("all.zip/X:"));
+}
+
+#[test]
+fn zip_of_an_extracted_capture_keeps_what_its_own_log_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(&[("X/collection_context.json", b"{}")]);
+    write_file(dir.path(), "C.log", &log_for(&zip));
+    let path = write_file(dir.path(), "C.zip", &zip);
+    let report = check(&[&path]);
+    let diagnosis = &only(&report).diagnosis;
+    assert_eq!(diagnosis.verdict, Warn);
+    assert_eq!(
+        diagnosis.conclusion,
+        "The zip is intact and matches the log's hash. It holds an extracted capture whose log was not checked."
+    );
+    assert_eq!(diagnosis.actions, [ORIGINAL_ACTION]);
+}
+
+#[test]
+fn bundle_that_also_holds_an_extracted_capture_warns() {
+    let good = stored_zip(CAPTURE);
+    let report = check_bundle(&[("C.zip", &good), ("X/collection_context.json", b"{}")]);
+    let capture = only(&report);
+    assert_eq!(verdicts(&capture.children), [("C.zip", Pass)]);
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip is intact. Captures inside: 1 passed, 0 with warnings, 0 failed. It holds an extracted capture whose log was not checked."
+    );
+    assert_eq!(capture.diagnosis.actions, [ORIGINAL_ACTION]);
+}
+
+#[test]
+fn zip_that_holds_only_a_velociraptor_log_is_a_bundle() {
+    let log = log_for(b"zip");
+    let report = check_bundle(&[("a/C.log", &log), ("a/app.log", b"unrelated\n")]);
+    let capture = only(&report);
+    assert_eq!(names(&capture.children), ["a/C.log"]);
+    assert!(capture.children[0].log.is_some());
+    assert!(capture.children[0].diagnosis.conclusion.contains("no zip"));
+    assert_eq!(capture.diagnosis.verdict, Warn);
+}
+
+#[test]
+fn unrelated_log_does_not_make_a_zip_a_bundle() {
+    let report = check_bundle(&[("app.log", b"unrelated\n")]);
+    let capture = only(&report);
+    assert!(capture.children.is_empty());
+    assert_eq!(capture.diagnosis.verdict, Pass);
+    assert_eq!(capture.diagnosis.conclusion, NOT_A_CAPTURE);
+}
+
+#[test]
+fn named_log_mentions_the_unchecked_zip_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    let zip = write_file(dir.path(), "C (1).zip", &good);
+    write_file(dir.path(), "D.zip", &good);
+    let log = write_file(dir.path(), "C.log", &log_for(&good));
+
+    let report = check(&[&log]);
+    let capture = only(&report);
+    assert!(capture.zip.is_none());
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    assert_eq!(
+        capture.diagnosis.conclusion,
+        "The zip `C (1).zip` is beside this log but was not checked. The log shows a finished collection."
+    );
+    assert_eq!(capture.diagnosis.actions, ["Run VeloCheck on `C (1).zip`."]);
+
+    let report = check(&[&log, &zip]);
+    assert_eq!(only(&report).name, zip.display().to_string());
+    assert_eq!(only(&report).diagnosis.verdict, Pass);
+}
+
+#[test]
+fn named_log_ignores_a_zip_that_belongs_to_another_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    write_file(dir.path(), "C (1).zip", &good);
+    write_file(dir.path(), "C (1).log", &log_for(&good));
+    let log = write_file(dir.path(), "C.log", &log_for(b"zip"));
+    let report = check(&[&log]);
+    assert!(only(&report).diagnosis.conclusion.contains("no zip"));
+}
