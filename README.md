@@ -32,7 +32,8 @@ The program is `target/release/velocheck`. Copy it anywhere on your `PATH`; it n
     velocheck Collection-HOST01.zip
     velocheck captures/
 
-You can give zips, logs and folders. Folders are searched with their subfolders.
+You can give zips, logs and folders. Folders are searched with their subfolders. On Windows, give the folder instead of
+`*.zip`: cmd and PowerShell do not expand it.
 
 | Flag | Effect |
 |---|---|
@@ -54,25 +55,31 @@ from `skipped` in the `--json` output.
 
 ## Results
 
-**PASS**: the zip is intact and nothing important was found. If there is no `.log`, the result says that the hash could
-not be compared.
+**PASS**: the zip is intact, and the log shows nothing that puts the collection in doubt. The log can still have
+warnings: the result then says how many, so review them. If there is no `.log`, the result says that the hash could not
+be compared.
 
-**WARN**: usable, but read the reason first. Common ones:
+**WARN**: read the reason before you use the capture. Often it is usable, but some warnings mean that part or all of it
+was not checked. Common ones:
 
 | Cause | What to do |
 |---|---|
 | Some files were not collected or parsed, or a step timed out | Review the listed files, and re-collect only what matters. |
 | The hash differs from the log's, but the zip is intact | Check that the zip and the log are from the same run. |
 | The log stops early | Get the complete log from the endpoint. |
+| A zip inside another zip, or a zip that could not be read: it was not checked | Extract it, or make it readable, and check it again. |
+| A log without its zip: no collected files were checked | Get the zip, or give both the same name in one folder. |
 | Some file names are repeated | Extract with a tool that can keep every copy. |
-| Encrypted files, or `--quick` | Decrypt them and check the result, or run without `--quick`. |
+| Encrypted files, or `--quick`: not everything was checked | Decrypt them and check the result, or run without `--quick`. |
 
 **FAIL**: the zip is damaged. Main causes:
 
 | Cause | How it looks | What to do |
 |---|---|---|
 | Cut off during collection | The end of the zip is missing, and the log stops early or says that the disk is full | Re-collect to a drive with more space. |
-| Damaged after collection | The log shows a finished collection, but the hash differs | Copy the zip from the endpoint again. Compare hashes before you re-collect. |
+| Damaged after collection | The log shows a finished collection, but the hash differs | Copy the zip from the endpoint again. Compare hashes before you re-collect, even if the log also says that the disk was full. |
+| Not a zip | The file is empty, or is something else, such as a saved web page | Download or copy it again. |
+| Overlapping entries | Files in the zip share the same bytes, which no normal zip does; its contents are not read | Do not extract it. Copy it again. |
 | Files split by a failed write | Damaged files appear twice under the same name, often with a matching hash | Re-collect those files to a different drive. |
 
 For a split file, the zip holds a damaged first piece and then the rest of the data under the same name. **Extracting

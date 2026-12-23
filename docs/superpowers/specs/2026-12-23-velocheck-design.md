@@ -55,7 +55,8 @@ empty logs without a zip, and extracted evidence.
 ## Zip checks
 
 1. Structure: is the end-of-archive directory present and readable? If not, a
-   file that does not start with `PK` is reported as `not-a-zip`. Zip64 must work. Captures over 20 GB are normal.
+   file that does not start with `PK` is reported as `not-a-zip`. Zip64 must
+   work. Captures over 20 GB are normal.
 2. SHA-256 of the file against `Container hash` in the external log.
 3. Read every entry and verify its CRC and size. Entries that overlap are damage
    (`overlapping-entries`), and then nothing in the zip is read: a tiny file could
@@ -75,6 +76,11 @@ captures get integrity checks only.
 
 A name that appears more than once is a warning, because extracting can overwrite
 one copy with another. If a copy is damaged, it is reported as a split file.
+
+A protected capture holds `metadata.json` and an encrypted `data.zip`. Only that
+`data.zip` is left unchecked, and the zip is "partly verified"; other zips and
+logs beside it are checked. If `data.zip` is not encrypted, the zip is an
+ordinary bundle.
 
 Extracted captures are not checked, since nothing can be compared with the
 collector's hash. Their evidence is listed as skipped, which does not change the
@@ -107,7 +113,7 @@ message text:
 |---|---|---|
 | Critical | red | out of space, log stops before completion, panic, memory limit reached |
 | Warning | yellow | files that could not be opened, timeouts, corrupt source data |
-| Info | cyan | output folder, temp folder, host, duration, file counts |
+| Info | cyan | output and temp folders, collection start and end |
 | Harmless | dim, counted only | access denied on protected processes, switch to temp-file backing |
 
 Repeated messages are grouped with a count. Findings about files list up to 10 of
@@ -126,7 +132,7 @@ never write one use their own completion message.
 
 | Zip | Log | Conclusion | Recommendation |
 |---|---|---|---|
-| Intact | Complete, hash matches | Pass | None |
+| Intact | Complete, hash matches | Pass; if the log has warnings that do not matter here, says how many | None |
 | Intact | Hash differs | Warning: log may be from another run, or the zip changed | Confirm the pair; get the original |
 | Damaged | Complete, hash differs | Likely damaged after collection; then "Also, the log says ..." for any cause it states | Re-copy from the endpoint and compare hashes before re-collecting. For a stated cause, re-collect if the endpoint's copy has the same hash as this file |
 | Damaged files, directory readable; split files or hash matches | Any | Likely a failed write to the output drive during collection | Do not rely on the listed files; re-collect them to a different drive |
