@@ -180,8 +180,10 @@ fn closest_log_name_wins() {
     assert_eq!(only(&check(&[&path])).diagnosis.verdict, Warn);
 }
 
-const NO_LOG_MATCHES: &str = "No log in this run matches this zip by name or hash.";
-const NO_ZIP_MATCHES: &str = "No zip in this run matches this log by name or hash.";
+const NO_LOG_MATCHES: &str =
+    "No log in this run matches this zip by name in the same folder, or by hash.";
+const NO_ZIP_MATCHES: &str =
+    "No zip in this run matches this log by name in the same folder, or by hash.";
 const SAME_NAME: &str =
     "Give the zip and its log the same name in one folder, then run this check again.";
 const HASH_MATCHES: &str = "The zip is intact and matches the log's hash.";
@@ -239,8 +241,8 @@ fn unmatched_zip_and_log_do_not_claim_that_the_other_is_missing() {
     let report = check_with(&[dir.path()], true);
     for capture in &report.captures {
         let conclusion = &capture.diagnosis.conclusion;
-        assert!(conclusion.contains("by name."), "{conclusion}");
-        assert!(!conclusion.contains("by name or hash"), "{conclusion}");
+        let text = "by name in the same folder. A quick check does not compare hashes.";
+        assert!(conclusion.contains(text), "{conclusion}");
     }
 
     fs::write(&zip, truncate(&good, 70)).unwrap();
@@ -284,22 +286,237 @@ fn the_only_zip_and_log_named_are_paired() {
     assert!(conclusion.contains("`D.log` is empty"), "{conclusion}");
 }
 
+const FULL_DISK: &str = "There is not enough space on the disk.";
+
+/// Adds a line to a log, before its last line.
+fn with_line(log: &[u8], line: &str) -> Vec<u8> {
+    let log = String::from_utf8(log.to_vec()).unwrap();
+    let (first, rest) = log.split_once('\n').unwrap();
+    format!("{first}\n[ERROR] 2026-01-01T00:00:01Z {line}\n{rest}").into_bytes()
+}
+
+/// A finished log in the format that states no hash.
+const NO_HASH: &[u8] =
+    br#"{"level":"info","msg":"This is Velociraptor","time":"2026-01-01T00:00:00Z"}
+{"level":"info","msg":"Collection completed in 5 seconds","time":"2026-01-01T00:00:05Z"}
+"#;
+
+/// The run on these files, named and then as a folder.
+fn both_ways(files: &[(&str, &[u8])], named: &[&str]) -> [RunReport; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, data) in files {
+        fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+        write_file(dir.path(), name, data);
+    }
+    let paths: Vec<_> = named.iter().map(|name| dir.path().join(name)).collect();
+    let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    [check(&paths), check(&[dir.path()])]
+}
+
+#[track_caller]
+fn assert_says_other_log(log: &CaptureReport, zip: &str) {
+    let conclusion = &log.diagnosis.conclusion;
+    assert!(conclusion.starts_with("Its hash matches `"), "{conclusion}");
+    let text = format!("{zip}`, which was checked with another log.");
+    assert!(conclusion.contains(&text), "{conclusion}");
+}
+
 #[test]
-fn log_with_the_same_name_comes_before_one_with_the_same_hash() {
+fn extra_log_with_the_hash_of_a_zip_keeps_its_findings() {
     let good = stored_zip(CAPTURE);
-    let (dir, _, log) = apart(&good, &log_for(&good));
-    write_file(dir.path(), "a/C.log", &log_for(b"other zip"));
-    let report = check(&[dir.path()]);
-    let capture = only(&report);
-    assert_eq!(capture.diagnosis.verdict, Warn);
-    let conclusion = &capture.diagnosis.conclusion;
-    assert!(conclusion.contains("hash differs"), "{conclusion}");
-    let skipped = only_line(&report.skipped);
-    assert!(skipped.starts_with(&log.display().to_string()), "{skipped}");
-    assert!(
-        skipped.contains("C.zip`, which already has a log"),
-        "{skipped}"
+    let full = with_line(&log_for(&good), FULL_DISK);
+    let (matching, warned) = (log_for(&good), with_line(&log_for(&good), "odd error"));
+    for (first, second, extra) in [
+        // The same-named log has no hash, so it stays.
+        (("C.log", NO_HASH), ("D.log", &*full), "D.log"),
+        (("x.log", &*matching), ("y.log", &*full), "y.log"),
+        (("x.log", &*matching), ("y.log", &*warned), "y.log"),
+    ] {
+        let files = [("C.zip", &*good), first, second];
+        for report in both_ways(&files, &["C.zip", first.0, second.0]) {
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(verdicts(&report.captures), [("C.zip", Pass), (extra, Warn)]);
+            let log = &report.captures[1];
+            assert_says_other_log(log, "C.zip");
+            assert!(!log.log.as_ref().unwrap().findings.is_empty());
+        }
+    }
+    let files = [("C.zip", &*good), ("C.log", NO_HASH), ("D.log", &*full)];
+    let [named, _] = both_ways(&files, &["C.zip", "D.log"]);
+    assert_eq!(
+        verdicts(&named.captures),
+        [("C.zip", Pass), ("D.log", Warn)]
     );
+    let diagnosis = &named.captures[1].diagnosis;
+    assert!(diagnosis.conclusion.contains("disk full"), "{diagnosis:?}");
+
+    // One that adds nothing is only listed.
+    let files = [
+        ("C.zip", &*good),
+        ("x.log", &*matching),
+        ("y.log", &*matching),
+    ];
+    for report in both_ways(&files, &["C.zip", "x.log", "y.log"]) {
+        assert_eq!(only(&report).diagnosis.verdict, Pass);
+        let skipped = only_line(&report.skipped);
+        assert!(skipped.contains("y.log: its hash matches `"), "{skipped}");
+    }
+}
+
+#[test]
+fn extra_log_in_a_bundle_keeps_its_findings() {
+    let good = stored_zip(CAPTURE);
+    let full = with_line(&log_for(&good), FULL_DISK);
+    let report = check_bundle(&[("C.zip", &good), ("C.log", NO_HASH), ("D.log", &full)]);
+    let children = &only(&report).children;
+    assert_eq!(verdicts(children), [("C.zip", Pass), ("D.log", Warn)]);
+    assert_says_other_log(&children[1], "C.zip");
+}
+
+#[test]
+fn log_with_the_same_hash_beats_a_same_named_one_with_another() {
+    let mut damaged = stored_zip(CAPTURE);
+    let at = position(&damaged, b"quick brown");
+    damaged[at] ^= 1;
+    let (stale, right) = (log_for(b"other zip"), log_for(&damaged));
+    let files = [("C.zip", &*damaged), ("C.log", &*stale), ("D.log", &*right)];
+    // Also when the same-named log was only found beside the zip.
+    let [named, folder] = both_ways(&files, &["C.zip", "D.log"]);
+    let [all, _] = both_ways(&files, &["C.zip", "C.log", "D.log"]);
+    let bundle = check_bundle(&files);
+    let captures = [
+        &named.captures,
+        &folder.captures,
+        &all.captures,
+        &bundle.captures[0].children,
+    ];
+    for captures in captures {
+        assert_eq!(verdicts(captures), [("C.log", Warn), ("C.zip", Fail)]);
+        let zip = &captures[1].diagnosis.conclusion;
+        assert!(zip.contains("copying it again will not help"), "{zip}");
+        let log = &captures[0].diagnosis.conclusion;
+        assert!(log.starts_with("This log is from another run"), "{log}");
+        assert!(log.contains("C.zip`"), "{log}");
+    }
+    assert!(folder.skipped.is_empty(), "{:?}", folder.skipped);
+}
+
+#[test]
+fn logs_with_swapped_names_are_matched_by_hash() {
+    let a = stored_zip(CAPTURE);
+    let b = deflated_zip(CAPTURE);
+    let (log_a, log_b) = (log_for(&a), log_for(&b));
+    let files = [
+        ("A.zip", &*a),
+        ("B.zip", &*b),
+        ("A.log", &*log_b),
+        ("B.log", &*log_a),
+    ];
+    for report in both_ways(&files, &["A.zip", "B.zip"]) {
+        assert_eq!(
+            verdicts(&report.captures),
+            [("A.zip", Pass), ("B.zip", Pass)]
+        );
+        for capture in &report.captures {
+            assert_eq!(capture.diagnosis.conclusion, HASH_MATCHES);
+        }
+    }
+}
+
+#[test]
+fn copies_of_a_zip_share_the_log_with_their_hash() {
+    let good = stored_zip(CAPTURE);
+    let (log, stale) = (log_for(&good), log_for(b"other zip"));
+    let files = [
+        ("a/C.zip", &*good),
+        ("a/C.log", &*log),
+        ("b/E.zip", &*good),
+        ("c/F.zip", &*good),
+        ("c/F.log", &*stale),
+    ];
+    for report in both_ways(&files, &["a/C.zip", "b/E.zip", "c/F.zip"]) {
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(
+            verdicts(&report.captures),
+            [
+                ("C.zip", Pass),
+                ("E.zip", Pass),
+                ("F.log", Warn),
+                ("F.zip", Pass)
+            ]
+        );
+    }
+}
+
+#[test]
+fn named_file_that_is_not_a_log_is_not_called_the_log_of_the_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    for data in [&b"0123  C.zip\n"[..], b""] {
+        let other = write_file(dir.path(), "C.sha256", data);
+        let report = check(&[&zip, &other]);
+        assert!(only_line(&report.errors).contains("C.sha256: "));
+        assert_eq!(verdicts(&report.captures), [("C.zip", Pass)]);
+        let conclusion = &report.captures[0].diagnosis.conclusion;
+        assert!(!conclusion.contains("sha256"), "{conclusion}");
+    }
+}
+
+#[test]
+fn same_names_in_different_folders_are_not_denied() {
+    let good = stored_zip(CAPTURE);
+    let other = log_for(b"other zip");
+    let files = [("z/C.zip", &*good), ("l/C.log", &*other)];
+    let [_, folder] = both_ways(&files, &["z/C.zip"]);
+    let texts = folder.captures.iter().map(|c| &c.diagnosis.conclusion);
+    for (conclusion, text) in texts.zip([NO_ZIP_MATCHES, NO_LOG_MATCHES]) {
+        assert!(conclusion.contains(text), "{conclusion}");
+    }
+}
+
+#[test]
+fn hash_of_a_zip_that_was_not_read_is_not_denied() {
+    let good = stored_zip(CAPTURE);
+    let bundle = deflated_zip(&[("x/C.zip", &good)]);
+    let log = log_for(&good);
+    for named in [&["all.zip", "HOST01.log"][..], &["all.zip"]] {
+        let files = [("all.zip", &*bundle), ("HOST01.log", &*log)];
+        let [first, folder] = both_ways(&files, named);
+        let reports = if named.len() == 2 {
+            vec![first, folder]
+        } else {
+            vec![folder]
+        };
+        for report in reports {
+            assert_eq!(
+                verdicts(&report.captures),
+                [("HOST01.log", Warn), ("all.zip", Warn)]
+            );
+            let conclusion = &report.captures[0].diagnosis.conclusion;
+            let text = "No zip in this run matches this log by name in the same folder. Some zips in the run could not be read, so their hashes were not compared.";
+            assert!(conclusion.starts_with(text), "{conclusion}");
+            let zip = &report.captures[1].diagnosis.conclusion;
+            assert!(!zip.contains("hash differs"), "{zip}");
+        }
+    }
+}
+
+#[test]
+fn named_log_that_lost_to_a_same_named_one_does_not_deny_the_zip() {
+    let good = stored_zip(CAPTURE);
+    let (right, other) = (log_for(&good), log_for(b"other zip"));
+    for lost in [&*other, NO_HASH] {
+        let files = [("C.zip", &*good), ("C.log", &*right), ("D.log", lost)];
+        for report in both_ways(&files, &["C.zip", "D.log"]) {
+            assert_eq!(
+                verdicts(&report.captures),
+                [("C.zip", Pass), ("D.log", Warn)]
+            );
+            let conclusion = &report.captures[1].diagnosis.conclusion;
+            let text = "This log does not match the zip checked in this run.";
+            assert!(conclusion.starts_with(text), "{conclusion}");
+        }
+    }
 }
 
 #[test]
@@ -1255,14 +1472,35 @@ fn named_one_of_two_logs_for_a_zip_is_used() {
         let skipped = only_line(&report.skipped);
         assert!(skipped.contains("D.log: not used"), "{skipped}");
     }
-    // A named log comes before one beside a named zip.
+    // The hash decides, even against a named log. That one is still reported.
     for inputs in [[&beside_target, &link], [&link, &beside_target]] {
         let report = check(&inputs.map(|path| path.as_path()));
-        assert_eq!(only(&report).diagnosis.verdict, Warn);
-        let skipped = only_line(&report.skipped);
-        let expected = format!("{}: not used", beside_link.display());
-        assert!(skipped.starts_with(&expected), "{skipped}");
+        // The folders' names are random, and so is the order.
+        let mut found = verdicts(&report.captures);
+        found.sort();
+        assert_eq!(found, [("C.zip", Pass), ("D.log", Warn)]);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     }
+    // Without a hash to decide, the named log comes first.
+    fs::write(&beside_target, NO_HASH).unwrap();
+    let report = check(&[&beside_target, &link]);
+    assert_eq!(only(&report).diagnosis.verdict, Pass);
+    let skipped = only_line(&report.skipped);
+    let expected = format!("{}: its hash matches", beside_link.display());
+    assert!(skipped.contains(&expected), "{skipped}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unused_log_beside_another_name_of_a_zip_keeps_its_findings() {
+    let (other, dir, good) = linked_zip();
+    write_file(dir.path(), "C.log", &log_for(&good));
+    let full = with_line(&log_for(b"other zip"), FULL_DISK);
+    write_file(other.path(), "D.log", &full);
+    let report = check(&[&dir.path().join("C.zip")]);
+    let mut found = verdicts(&report.captures);
+    found.sort();
+    assert_eq!(found, [("C.zip", Pass), ("D.log", Warn)]);
 }
 
 #[cfg(unix)]

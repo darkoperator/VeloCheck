@@ -95,16 +95,26 @@ Three formats:
 - `log.json` inside the zip
 
 A log is paired with a zip by file name in the same folder, ignoring browser
-suffixes like ` (1)`. After that, a leftover log is paired with a leftover zip
-when its `Container hash` equals the zip's SHA-256, or when the user named
-exactly one zip and one log and nothing else. The same rules hold inside
-bundles. A name match always comes first; a log whose hash is that of a zip that
-already has a log is listed as skipped. No file is read twice for this.
+suffixes like ` (1)`. After that, a zip without a log gets one whose `Container
+hash` equals its SHA-256. A same-named log keeps its place unless it states
+another hash and some log in the run has the right one: that log wins, and the
+same-named one is reported as from another run. Copies of a zip can share a log.
+The same rules hold inside bundles. Last, if the user named exactly one zip and
+one log and nothing else, they are a pair, unless the zip is a bundle that holds
+captures. No file is read twice for this.
+
+A log that has the hash of a zip checked with another log is only listed as
+skipped if it adds nothing: it finished, and has no finding above Info.
+Otherwise it is its own result, at least a warning. A log that the user named is
+never dropped silently.
 
 If there is no external log, use the one inside the zip. A log on its own is
 still analyzed, and the missing zip is noted. If zips and logs are both left
 over, neither says that the other is missing: both say that none in this run
-matches, and ask for the same name in one folder.
+matches by name in the same folder, or by hash, and ask for the same name in one
+folder. If some zips could not be read, or in a quick check, they say that hashes
+were not compared. If every zip has another log, the log says that it does not
+match the zip checked in this run.
 
 Log levels are not trusted, since real failures appear as INFO. Rules match
 message text:
@@ -144,7 +154,7 @@ never write one use their own completion message.
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
 | Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
 | Intact | Only the one inside the zip | Pass; says there is no separate `.log`, so the hash could not be compared | None |
-| Any | None matches, but the run has leftover logs | As for a missing log, but says that no log in this run matches by name or hash | Give the zip and its log the same name in one folder, and check again |
+| Any | None matches, but the run has leftover logs | As for a missing log, but says that no log in this run matches | Give the zip and its log the same name in one folder, and check again |
 
 For any other damaged zip the first cause that applies leads:
 

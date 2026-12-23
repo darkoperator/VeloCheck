@@ -25,6 +25,9 @@ const COPY_WILL_NOT_HELP: &str = "It matches the log's hash, so copying it again
 const RE_COLLECT: &str = "Re-collect, then run this check on the new capture.";
 const SAME_NAME: &str =
     "Give the zip and its log the same name in one folder, then run this check again.";
+const GET_ITS_ZIP: &str =
+    "To check the run that this log describes, get its zip and run this check on both.";
+const REVIEW_LOG: &str = "Review what this log says about that zip too.";
 const STOPPED_CAUSES: &str = "a full disk, a removed drive, or a stopped process";
 
 /// Something wrong that does not by itself mean the zip is damaged.
@@ -49,7 +52,11 @@ pub fn diagnose(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Diagnosis {
 /// its own.
 pub(crate) fn diagnose_unmatched(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     let mut diagnosis = diagnose(Some(zip), log);
-    let unmatched = no_match("log", "zip", zip.sha256.is_none());
+    let hashes = match zip.sha256 {
+        Some(_) => Hashes::Compared,
+        None => Hashes::Quick,
+    };
+    let unmatched = no_match("No log in this run matches this zip", hashes);
     if diagnosis.verdict == Verdict::Pass {
         // The usual text would say that there is no log.
         let warnings = log.map(warnings_note).unwrap_or_default();
@@ -61,13 +68,27 @@ pub(crate) fn diagnose_unmatched(zip: &ZipReport, log: Option<&LogReport>) -> Di
     diagnosis
 }
 
-fn no_match(missing: &str, this: &str, quick: bool) -> String {
-    if quick {
-        format!(
-            "No {missing} in this run matches this {this} by name. A quick check does not compare hashes."
-        )
-    } else {
-        format!("No {missing} in this run matches this {this} by name or hash.")
+/// Whether every zip's hash could be compared with the logs' hashes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Hashes {
+    #[default]
+    Compared,
+    /// Some zips could not be read.
+    SomeUnread,
+    /// A quick check has no hashes.
+    Quick,
+}
+
+/// Completes a sentence that denies a match, without denying more than was
+/// compared.
+fn no_match(start: &str, hashes: Hashes) -> String {
+    let by_name = format!("{start} by name in the same folder");
+    match hashes {
+        Hashes::Compared => format!("{by_name}, or by hash."),
+        Hashes::SomeUnread => format!(
+            "{by_name}. Some zips in the run could not be read, so their hashes were not compared."
+        ),
+        Hashes::Quick => format!("{by_name}. A quick check does not compare hashes."),
     }
 }
 
@@ -415,9 +436,19 @@ pub(crate) enum ZipOfLog<'a> {
     /// A zip with this name lies beside the log but was not checked.
     Beside(&'a str),
     /// The run has zips without a log, but none is known to be this log's.
-    Unmatched {
-        quick: bool,
+    Unmatched(Hashes),
+    /// Every zip in the run has another log. `one` tells whether there is only
+    /// one zip.
+    NotChecked {
+        one: bool,
+        hashes: Hashes,
     },
+    /// The log lies beside another name of this zip, which has another log.
+    NotUsed(&'a str),
+    /// The log has the hash of this zip, which has another log.
+    HashMatches(&'a str),
+    /// The log has the name of this zip, but another log has the zip's hash.
+    OtherRun(&'a str),
 }
 
 /// Diagnoses a log alone.
@@ -427,7 +458,33 @@ pub(crate) fn without_zip(log: Option<&LogReport>, zip: ZipOfLog) -> Diagnosis {
             format!("The zip `{zip}` is beside this log but was not checked."),
             format!("Run VeloCheck on `{zip}`."),
         ),
-        ZipOfLog::Unmatched { quick } => (no_match("zip", "log", quick), SAME_NAME.to_string()),
+        ZipOfLog::Unmatched(hashes) => (
+            no_match("No zip in this run matches this log", hashes),
+            SAME_NAME.to_string(),
+        ),
+        ZipOfLog::NotChecked { one, hashes } => {
+            let zips = if one { "the zip" } else { "any zip" };
+            let start = format!("This log does not match {zips} checked in this run");
+            let conclusion = match hashes {
+                Hashes::Compared => format!("{start}."),
+                _ => no_match(&start, hashes),
+            };
+            (conclusion, GET_ITS_ZIP.to_string())
+        }
+        ZipOfLog::NotUsed(zip) => (
+            format!("This log was not used for `{zip}`, which was checked with another log."),
+            REVIEW_LOG.to_string(),
+        ),
+        ZipOfLog::HashMatches(zip) => (
+            format!("Its hash matches `{zip}`, which was checked with another log."),
+            REVIEW_LOG.to_string(),
+        ),
+        ZipOfLog::OtherRun(zip) => (
+            format!(
+                "This log is from another run: it has the name of `{zip}`, but another log has the hash of that zip."
+            ),
+            GET_ITS_ZIP.to_string(),
+        ),
         ZipOfLog::Missing => (
             "There is no zip, so no collected files were checked.".to_string(),
             "Get the capture zip and run this check again.".to_string(),
