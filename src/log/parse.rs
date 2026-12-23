@@ -11,9 +11,11 @@ use crate::model::LogFormat;
 /// Longest line kept; the rest of a longer one is discarded.
 const MAX_LINE: usize = 1 << 20;
 
+/// The start of a text log line; the message is what follows. Matching the
+/// message too would be far slower.
 static TEXT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\[([A-Za-z]+)\] (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?: (.*))?$",
+        r"^\[([A-Za-z]+)\] (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?: |$)",
     )
     .unwrap()
 });
@@ -39,6 +41,10 @@ pub(super) struct Line {
 
 /// Makes log text safe to print: logs are untrusted input.
 pub fn clean(text: &str) -> String {
+    // Most lines are plain ASCII with nothing to remove, and are just copied.
+    if text.bytes().all(|b| matches!(b, b' '..=b'~') && b != b'<') {
+        return text.to_string();
+    }
     MARKUP
         .replace_all(text, "")
         .chars()
@@ -89,7 +95,7 @@ pub(super) fn parse_line(text: &str, embedded: bool) -> Line {
             time: Some(found[2].to_string()),
             from_log_json: false,
             error_level: is_error(&found[1]),
-            message: tidy(found.get(3).map_or("", |message| message.as_str())),
+            message: tidy(&text[found[0].len()..]),
         };
     }
     Line {

@@ -30,23 +30,27 @@ static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Pattern, severity, code and title. The first that matches wins.
+///
+/// A file path must not decide a classification, so `Harmless` patterns are tied
+/// to the start of their message, and `Critical` phrases that a folder name can
+/// hold must follow `: `, which no Windows path contains, or start the message.
 #[rustfmt::skip]
 const RULES: &[(&str, Severity, &str, &str)] = &[
-    (r"not enough space on the disk|no space left on device|disk full",
+    (r"(?:^|: )(?:(?:there is )?not enough space on the disk|no space left on device)|(?:^|: )disk full\.?$",
         Severity::Critical, "out-of-space", "Ran out of disk space"),
     (r"panic:|fatal error:",
         Severity::Critical, "crash", "Velociraptor crashed"),
-    (r"MemoryError|memory limit",
+    (r"(?:^|: )(?:MemoryError\b|(?:exceeded )?memory limit)",
         Severity::Critical, "memory-limit", "Memory limit reached"),
     (r"Timeout Error|timed out",
         Severity::Warning, "timeout", "A collection step timed out"),
-    (r"(?:OpenProcess|token:).*Access is denied|Module32First",
+    (r"^token:.*Access is denied|^modules:.*Module32First",
         Severity::Harmless, "protected-process", "Protected Windows process could not be read"),
-    (r"switch to tempfile backing",
+    (r"^Materialize of LET.*switch to tempfile backing",
         Severity::Harmless, "tempfile-backing", "Large result set buffered in a temp file"),
-    (r"Unable to open file /uploads/.*not a valid zip file",
+    (r"^Unable to open file /uploads/.*not a valid zip file",
         Severity::Harmless, "no-bundled-tools", "No bundled tools inside an uploaded file"),
-    (r"GetFileInformationByHandle.*GLOBALROOT|GLOBALROOT.*GetFileInformationByHandle",
+    (r"^Globber:.*(?:GetFileInformationByHandle.*GLOBALROOT|GLOBALROOT.*GetFileInformationByHandle)",
         Severity::Harmless, "raw-disk-probe", "Raw disk device probe"),
     (r"upload: Unable to open",
         Severity::Warning, "file-not-collected", "A file was not collected"),

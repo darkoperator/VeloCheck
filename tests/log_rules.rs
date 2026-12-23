@@ -111,7 +111,6 @@ fn protected_process() {
     for message in [
         "token: OpenProcess for 4 (System) : Access is denied.",
         "token: Access is denied.",
-        "OpenProcess: Access is denied.",
         "modules: GetProcessModules 4 (System) : Module32First for pid 4: The handle is invalid.",
         "modules: Module32First for pid 4: The handle is invalid.",
     ] {
@@ -140,7 +139,7 @@ fn no_bundled_tools() {
 #[test]
 fn raw_disk_probe() {
     assert_class(
-        r"GetFileInformationByHandle \\?\GLOBALROOT\Device\Harddisk0: Incorrect function.",
+        r"Globber: GetFileInformationByHandle \\?\GLOBALROOT\Device\Harddisk0: Incorrect function.",
         Harmless,
         "raw-disk-probe",
     );
@@ -304,4 +303,51 @@ fn group_cap() {
     assert_eq!(unrecognized.map(|f| f.count).sum::<u64>(), 5000);
     let overflow = report.findings.iter().find(|f| f.count == 4000).unwrap();
     assert_eq!(overflow.example.as_deref(), Some("plugin baaa failed"));
+}
+
+#[test]
+fn a_path_cannot_make_a_message_harmless() {
+    for message in [
+        r"upload: Unable to open C:\x\Module32First.txt: open x: The system cannot find the file specified.",
+        r"upload: Unable to open C:\x\token: Access is denied",
+        r"upload: Unable to open C:\x\OpenProcess.log: Access is denied.",
+        r"upload: Unable to open C:\GLOBALROOT\GetFileInformationByHandle.txt: Access is denied.",
+        r"upload: Unable to open C:\switch to tempfile backing\a: Access is denied.",
+        r"upload: Unable to open C:\Unable to open file /uploads/ not a valid zip file: denied",
+    ] {
+        assert_class(message, Warning, "file-not-collected");
+    }
+}
+
+#[test]
+fn a_path_cannot_make_a_message_critical() {
+    for folder in [
+        "disk full",
+        "not enough space on the disk",
+        "no space left on device",
+        "MemoryError",
+        "old memory limit",
+    ] {
+        let message = format!(
+            r"upload: Unable to open C:\{folder}\a.txt: open x: The system cannot find the file specified."
+        );
+        assert_class(&message, Warning, "file-not-collected");
+    }
+    assert_class(
+        r"upload: Unable to open C:\a\disk full",
+        Warning,
+        "file-not-collected",
+    );
+}
+
+#[test]
+fn out_of_space_after_a_path_is_still_found() {
+    for message in [
+        r"upload: Unable to open C:\a.txt: write D:\out.zip: There is not enough space on the disk.",
+        "Disk full.",
+        "There is not enough space on the disk.",
+        "write /tmp/x: no space left on device (retrying)",
+    ] {
+        assert_class(message, Critical, "out-of-space");
+    }
 }
