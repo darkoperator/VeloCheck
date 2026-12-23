@@ -23,6 +23,8 @@ const COMMAND_NOTE: &str = "E: is an example. The zip is written to the output f
 const HASH_NOT_COMPARED: &str = "The hash was not compared in this quick check.";
 const COPY_WILL_NOT_HELP: &str = "It matches the log's hash, so copying it again will not help.";
 const RE_COLLECT: &str = "Re-collect, then run this check on the new capture.";
+const SAME_NAME: &str =
+    "Give the zip and its log the same name in one folder, then run this check again.";
 const STOPPED_CAUSES: &str = "a full disk, a removed drive, or a stopped process";
 
 /// Something wrong that does not by itself mean the zip is damaged.
@@ -34,12 +36,37 @@ struct Problem {
 
 pub fn diagnose(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Diagnosis {
     let Some(zip) = zip else {
-        return without_zip(log, None);
+        return without_zip(log, ZipOfLog::Missing);
     };
     match zip.state {
         ZipState::Intact => intact(zip, log),
         ZipState::Partial => partial(zip, log),
         ZipState::Damaged => damaged(zip, log),
+    }
+}
+
+/// Diagnoses a zip in a run that also has logs, none of which is known to be
+/// its own.
+pub(crate) fn diagnose_unmatched(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
+    let mut diagnosis = diagnose(Some(zip), log);
+    let unmatched = no_match("log", "zip", zip.sha256.is_none());
+    if diagnosis.verdict == Verdict::Pass {
+        // The usual text would say that there is no log.
+        diagnosis.conclusion = format!("The zip is intact. {unmatched}");
+    } else {
+        diagnosis.conclusion += &format!(" {unmatched}");
+    }
+    diagnosis.actions.insert(0, SAME_NAME.to_string());
+    diagnosis
+}
+
+fn no_match(missing: &str, this: &str, quick: bool) -> String {
+    if quick {
+        format!(
+            "No {missing} in this run matches this {this} by name. A quick check does not compare hashes."
+        )
+    } else {
+        format!("No {missing} in this run matches this {this} by name or hash.")
     }
 }
 
@@ -362,15 +389,26 @@ fn stated_cause(problem: Problem) -> (String, Vec<String>) {
     (conclusion, problem.actions)
 }
 
-/// Diagnoses a log alone. `beside` names a zip that lies beside the log but was
-/// not checked.
-pub(crate) fn without_zip(log: Option<&LogReport>, beside: Option<&str>) -> Diagnosis {
-    let (mut conclusion, action) = match beside {
-        Some(zip) => (
+/// What is known about the zip of a log that was checked without one.
+pub(crate) enum ZipOfLog<'a> {
+    Missing,
+    /// A zip with this name lies beside the log but was not checked.
+    Beside(&'a str),
+    /// The run has zips without a log, but none is known to be this log's.
+    Unmatched {
+        quick: bool,
+    },
+}
+
+/// Diagnoses a log alone.
+pub(crate) fn without_zip(log: Option<&LogReport>, zip: ZipOfLog) -> Diagnosis {
+    let (mut conclusion, action) = match zip {
+        ZipOfLog::Beside(zip) => (
             format!("The zip `{zip}` is beside this log but was not checked."),
             format!("Run VeloCheck on `{zip}`."),
         ),
-        None => (
+        ZipOfLog::Unmatched { quick } => (no_match("zip", "log", quick), SAME_NAME.to_string()),
+        ZipOfLog::Missing => (
             "There is no zip, so no collected files were checked.".to_string(),
             "Get the capture zip and run this check again.".to_string(),
         ),

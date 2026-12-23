@@ -10,7 +10,14 @@ It checks:
 - **The log**: whether the collection finished, and messages about full disks, crashes, timeouts and files that could
   not be collected.
 
-A log is matched to its zip by file name. Without one, VeloCheck uses the `log.json` inside the zip.
+A log is matched to its zip in this order:
+
+1. By file name, in the same folder: `C.log` or `C.zip.log` for `C.zip`. Browser suffixes such as ` (1)` are ignored.
+2. By hash, whatever the names and folders: the log's `Container hash` is the zip's SHA-256. `--quick` cannot do this.
+3. If you name exactly one zip and one log and nothing else, they are taken as a pair.
+
+If a zip and a log are still left over, both say that no match was found: give them the same name in one folder. A zip
+without a log is checked with the `log.json` inside it.
 
 ## Build
 

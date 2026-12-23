@@ -83,9 +83,17 @@ Three formats:
 - JSON lines with `level`, `msg`, `time` (older collectors)
 - `log.json` inside the zip
 
-A log is paired with a zip by file name, ignoring browser suffixes like ` (1)`.
+A log is paired with a zip by file name in the same folder, ignoring browser
+suffixes like ` (1)`. After that, a leftover log is paired with a leftover zip
+when its `Container hash` equals the zip's SHA-256, or when the user named
+exactly one zip and one log and nothing else. The same rules hold inside
+bundles. A name match always comes first; a log whose hash is that of a zip that
+already has a log is listed as skipped. No file is read twice for this.
+
 If there is no external log, use the one inside the zip. A log on its own is
-still analyzed, and the missing zip is noted.
+still analyzed, and the missing zip is noted. If zips and logs are both left
+over, neither says that the other is missing: both say that none in this run
+matches, and ask for the same name in one folder.
 
 Log levels are not trusted, since real failures appear as INFO. Rules match
 message text:
@@ -125,6 +133,7 @@ never write one use their own completion message.
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
 | Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
 | Intact | Only the one inside the zip | Pass; says there is no separate `.log`, so the hash could not be compared | None |
+| Any | None matches, but the run has leftover logs | As for a missing log, but says that no log in this run matches by name or hash | Give the zip and its log the same name in one folder, and check again |
 
 For any other damaged zip the first cause that applies leads:
 

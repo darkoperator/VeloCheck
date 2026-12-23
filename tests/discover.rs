@@ -180,20 +180,140 @@ fn closest_log_name_wins() {
     assert_eq!(only(&check(&[&path])).diagnosis.verdict, Warn);
 }
 
-#[test]
-fn log_in_another_folder_is_not_paired() {
-    let dir = tempfile::tempdir().unwrap();
-    let zip = stored_zip(CAPTURE);
-    write_file(dir.path(), "C.zip", &zip);
-    fs::create_dir(dir.path().join("logs")).unwrap();
-    write_file(dir.path(), "logs/C.log", &log_for(&zip));
+const NO_LOG_MATCHES: &str = "No log in this run matches this zip by name or hash.";
+const NO_ZIP_MATCHES: &str = "No zip in this run matches this log by name or hash.";
+const SAME_NAME: &str =
+    "Give the zip and its log the same name in one folder, then run this check again.";
+const HASH_MATCHES: &str = "The zip is intact and matches the log's hash.";
 
+/// A folder with `a/C.zip`, which holds `zip`, and `b/D.log`.
+fn apart(zip: &[u8], log: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["a", "b"] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+    }
+    let zip = write_file(dir.path(), "a/C.zip", zip);
+    let log = write_file(dir.path(), "b/D.log", log);
+    (dir, zip, log)
+}
+
+#[test]
+fn log_with_the_hash_of_a_zip_is_paired_whatever_their_names() {
+    let good = stored_zip(CAPTURE);
+    let (dir, zip, log) = apart(&good, &log_for(&good));
+    let second = write_file(dir.path(), "copy.zip", &good);
+    for inputs in [&[&*zip, &*log][..], &[dir.path()], &[&log, &zip, &second]] {
+        let report = check(inputs);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        for capture in &report.captures {
+            assert!(capture.name.ends_with(".zip"), "{}", capture.name);
+            assert_eq!(capture.diagnosis.verdict, Pass);
+            assert_eq!(capture.diagnosis.conclusion, HASH_MATCHES);
+        }
+    }
+}
+
+#[test]
+fn unmatched_zip_and_log_do_not_claim_that_the_other_is_missing() {
+    let good = stored_zip(&capture_with_log(LOG_JSON.as_bytes()));
+    let (dir, zip, _) = apart(&good, &log_for(b"other zip"));
     let report = check(&[dir.path()]);
     assert_eq!(
         verdicts(&report.captures),
-        [("C.zip", Pass), ("C.log", Warn)]
+        [("C.zip", Pass), ("D.log", Warn)]
     );
-    assert!(report.captures[0].log.is_none());
+    let [first, second] = [0, 1].map(|at| &report.captures[at].diagnosis);
+    assert_eq!(
+        first.conclusion,
+        format!("The zip is intact. {NO_LOG_MATCHES}")
+    );
+    assert_eq!(first.actions, [SAME_NAME]);
+    assert_eq!(
+        second.conclusion,
+        format!("{NO_ZIP_MATCHES} The log shows a finished collection.")
+    );
+    assert_eq!(second.actions, [SAME_NAME]);
+
+    // Hashes are not compared in a quick check, so nothing is said about them.
+    let report = check_with(&[dir.path()], true);
+    for capture in &report.captures {
+        let conclusion = &capture.diagnosis.conclusion;
+        assert!(conclusion.contains("by name."), "{conclusion}");
+        assert!(!conclusion.contains("by name or hash"), "{conclusion}");
+    }
+
+    fs::write(&zip, truncate(&good, 70)).unwrap();
+    let report = check(&[dir.path()]);
+    let damaged = &report.captures[0].diagnosis;
+    assert_eq!(damaged.verdict, Fail);
+    assert!(damaged.conclusion.ends_with(NO_LOG_MATCHES), "{damaged:?}");
+    assert_eq!(damaged.actions[0], SAME_NAME);
+
+    // A zip that is not a capture has no log to miss.
+    fs::write(&zip, stored_zip(&[("notes.txt", b"hello")])).unwrap();
+    let report = check(&[dir.path()]);
+    assert_eq!(report.captures[0].diagnosis.conclusion, NOT_A_CAPTURE);
+    assert!(report.captures[1].diagnosis.conclusion.contains("no zip"));
+}
+
+#[test]
+fn the_only_zip_and_log_named_are_paired() {
+    let good = stored_zip(CAPTURE);
+    let (dir, zip, log) = apart(&good, &log_for(b"other zip"));
+    for inputs in [[&*zip, &*log], [&log, &zip]] {
+        for quick in [false, true] {
+            let report = check_with(&inputs, quick);
+            let capture = only(&report);
+            assert_eq!(capture.name, zip.display().to_string());
+            assert!(capture.log.as_ref().unwrap().container_hash.is_some());
+            assert_eq!(capture.diagnosis.verdict, Warn);
+        }
+    }
+    // Not with anything else.
+    let other = write_file(dir.path(), "E.zip", &good);
+    assert_eq!(check(&[&zip, &log, &other]).captures.len(), 3);
+    assert_eq!(check(&[&dir.path().join("a"), &log]).captures.len(), 2);
+    let missing = dir.path().join("missing.zip");
+    assert_eq!(check(&[&zip, &log, &missing]).captures.len(), 2);
+
+    fs::write(&log, b"").unwrap();
+    let report = check(&[&zip, &log]);
+    assert!(only_line(&report.errors).contains("this log is empty"));
+    let conclusion = &report.captures[0].diagnosis.conclusion;
+    assert!(conclusion.contains("`D.log` is empty"), "{conclusion}");
+}
+
+#[test]
+fn log_with_the_same_name_comes_before_one_with_the_same_hash() {
+    let good = stored_zip(CAPTURE);
+    let (dir, _, log) = apart(&good, &log_for(&good));
+    write_file(dir.path(), "a/C.log", &log_for(b"other zip"));
+    let report = check(&[dir.path()]);
+    let capture = only(&report);
+    assert_eq!(capture.diagnosis.verdict, Warn);
+    let conclusion = &capture.diagnosis.conclusion;
+    assert!(conclusion.contains("hash differs"), "{conclusion}");
+    let skipped = only_line(&report.skipped);
+    assert!(skipped.starts_with(&log.display().to_string()), "{skipped}");
+    assert!(
+        skipped.contains("C.zip`, which already has a log"),
+        "{skipped}"
+    );
+}
+
+#[test]
+fn zip_in_a_bundle_is_paired_with_a_log_beside_the_bundle() {
+    let good = stored_zip(CAPTURE);
+    let bundle = stored_zip(&[("x/C.zip", &good), ("notes.txt", b"hello")]);
+    let (dir, zip, log) = apart(&bundle, &log_for(&good));
+    for inputs in [&[dir.path()][..], &[&zip, &log]] {
+        let report = check(inputs);
+        let capture = only(&report);
+        assert_eq!(capture.diagnosis.verdict, Pass);
+        assert!(capture.log.is_none());
+        assert_eq!(capture.children[0].diagnosis.conclusion, HASH_MATCHES);
+    }
 }
 
 #[test]
@@ -333,9 +453,9 @@ fn bundle_children_are_checked_and_paired() {
 }
 
 #[test]
-fn bundle_pairs_only_within_a_folder_and_reports_lone_logs() {
+fn bundle_pairs_names_only_within_a_folder_and_reports_lone_logs() {
     let good = stored_zip(CAPTURE);
-    let log = log_for(&good);
+    let log = log_for(b"other zip");
     let report = check_bundle(&[
         ("a/C.zip", &good),
         ("b/C.log", &log),
@@ -347,6 +467,16 @@ fn bundle_pairs_only_within_a_folder_and_reports_lone_logs() {
     assert!(capture.children[1].zip.is_none());
     assert!(capture.children[1].log.is_some());
     assert_eq!(capture.diagnosis.verdict, Warn);
+    let conclusions = capture.children.iter().map(|c| &c.diagnosis.conclusion);
+    for (conclusion, text) in conclusions.zip([NO_LOG_MATCHES, NO_ZIP_MATCHES]) {
+        assert!(conclusion.contains(text), "{conclusion}");
+    }
+
+    let report = check_bundle(&[("a/C.zip", &good), ("b/D.log", &log_for(&good))]);
+    let capture = only(&report);
+    assert_eq!(names(&capture.children), ["a/C.zip"]);
+    assert_eq!(capture.children[0].diagnosis.conclusion, HASH_MATCHES);
+    assert_eq!(capture.diagnosis.verdict, Pass);
 }
 
 #[test]

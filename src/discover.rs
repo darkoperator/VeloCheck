@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::diagnose::{diagnose, without_zip};
+use crate::diagnose::{ZipOfLog, diagnose, diagnose_unmatched, without_zip};
 use crate::log::{self, parse::clean};
 use crate::model::{Diagnosis, Finding, LogReport, Verdict, ZipReport, ZipState};
 use crate::source::{Source, is_read_failure};
@@ -67,31 +67,42 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
         skipped: Vec::new(),
     };
     let (files, named) = Search::new(&mut run).find(inputs);
+    let only_files = inputs.iter().all(|input| input.is_file());
     let (zips, logs): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| file.kind == Kind::Zip);
+    // Naming one of each and nothing else says that they belong together.
+    let is_pair = only_files && zips.len() == 1 && logs.len() == 1;
 
     let mut disk_logs = DiskLogs {
         named,
         ..DiskLogs::default()
     };
-    let mut captures = Vec::new();
+    let mut found = Vec::new();
     for zip in zips {
         let log = disk_logs.beside(&zip, &mut run);
         let name = zip.path.display().to_string();
-        let capture = match Source::file(&zip.path) {
+        let checked = match Source::file(&zip.path) {
             Ok(src) => run.check_zip(&src, name.clone(), &name, log, 0),
             Err(error) => run.unreadable(name.clone(), &name, log, &error),
         };
-        captures.push((zip.path, capture));
+        found.push((zip.path, checked));
     }
     for file in logs {
         if disk_logs.paired.contains(&file.real) {
             continue;
         }
         let name = file.path.display().to_string();
-        match disk_logs.read(&file.path, &file.real, &mut run) {
+        let log = disk_logs.read(&file.path, &file.real, &mut run);
+        if is_pair
+            && !matches!(log, LogFile::Log(_))
+            && let Some(Item::Zip(zip)) = found.first_mut().map(|(_, zip)| &mut zip.item)
+            && zip.log.is_missing()
+        {
+            zip.log = log.clone().for_zip(file_name(&file.path));
+        }
+        match log {
             LogFile::Log(log) => {
-                let zip = disk_logs.zip_beside(&file, &mut run);
-                captures.push((file.path, lone_log(name, *log, zip.as_deref())));
+                let beside = disk_logs.zip_beside(&file, &mut run);
+                found.push((file.path, Checked::log(name.clone(), name, log, beside)));
             }
             LogFile::Other if file.is_named() => {
                 let reason = if has_extension(&name, "log") {
@@ -105,9 +116,15 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
             LogFile::Other | LogFile::Empty | LogFile::Unreadable => {}
         }
     }
-    captures.sort_by(|(a, _), (b, _)| a.cmp(b));
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut found: Vec<_> = found.into_iter().map(|(_, checked)| checked).collect();
+    run.pair_by_hash(&mut found);
+    if is_pair {
+        pair_the_only_two(&mut found);
+    }
+    let left = Left::over_in(&found, run.quick);
     RunReport {
-        captures: captures.into_iter().map(|(_, capture)| capture).collect(),
+        captures: found.into_iter().map(|item| item.report(left)).collect(),
         errors: run.errors,
         skipped: run.skipped,
     }
@@ -381,6 +398,13 @@ struct ZipLog {
     report: Option<LogReport>,
     /// Why the best match gave no report. `report` is then from another log.
     problem: Option<LogProblem>,
+}
+
+impl ZipLog {
+    /// Whether nothing at all is known about a log.
+    fn is_missing(&self) -> bool {
+        self.report.is_none() && self.problem.is_none()
+    }
 }
 
 impl From<LogProblem> for ZipLog {
@@ -665,9 +689,119 @@ impl Member<'_> {
 /// What a zip holds besides evidence.
 #[derive(Default)]
 struct Inside {
-    children: Vec<CaptureReport>,
+    children: Vec<Checked>,
     /// Whether it also holds the folder of an extracted capture.
     holds_extracted: bool,
+}
+
+/// A zip or a lone log that was read. What it means is only decided once every
+/// log has been offered to every zip.
+struct Checked {
+    /// See [`CaptureReport::name`].
+    name: String,
+    /// Where it is, for messages.
+    place: String,
+    item: Item,
+}
+
+enum Item {
+    Zip(Box<CheckedZip>),
+    /// `beside` names a zip that lies beside the log but was not checked.
+    Log {
+        log: Box<LogReport>,
+        beside: Option<String>,
+    },
+}
+
+struct CheckedZip {
+    /// `Err` holds the diagnosis of a zip that exists but was not checked.
+    zip: Result<ZipReport, Diagnosis>,
+    /// The separate log.
+    log: ZipLog,
+    /// The `log.json` in the zip. It counts only without a separate log.
+    embedded: ZipLog,
+    inside: Inside,
+}
+
+/// Which kinds of files were left without a partner.
+#[derive(Clone, Copy, Default)]
+struct Left {
+    zips: bool,
+    logs: bool,
+    quick: bool,
+}
+
+impl Left {
+    fn over_in(items: &[Checked], quick: bool) -> Self {
+        let mut left = Self {
+            quick,
+            ..Self::default()
+        };
+        left.add(items);
+        left
+    }
+
+    fn add(&mut self, items: &[Checked]) {
+        for checked in items {
+            match &checked.item {
+                Item::Log { .. } => self.logs = true,
+                Item::Zip(zip) => {
+                    self.zips |= zip.log.report.is_none() && zip.may_be_capture();
+                    self.add(&zip.inside.children);
+                }
+            }
+        }
+    }
+}
+
+/// Pairs a zip and a log that are alone in the run.
+fn pair_the_only_two(items: &mut Vec<Checked>) {
+    let is_log = |checked: &Checked| matches!(checked.item, Item::Log { .. });
+    let Some(at) = items.iter().position(is_log) else {
+        return;
+    };
+    let is_left = |zip: &CheckedZip| zip.log.report.is_none();
+    if items
+        .iter()
+        .any(|c| matches!(&c.item, Item::Zip(zip) if is_left(zip)))
+        && let Item::Log { log, .. } = items.remove(at).item
+        && let Some(Item::Zip(zip)) = items.first_mut().map(|checked| &mut checked.item)
+    {
+        zip.log.report = Some(*log);
+    }
+}
+
+/// Notes the hash of every zip, with its place and whether a log is wanted: a
+/// copy of the zip can have one already.
+fn note_hashes(items: &[Checked], hashes: &mut HashMap<String, (String, bool)>) {
+    for checked in items {
+        if let Item::Zip(zip) = &checked.item {
+            if let Ok(ZipReport {
+                sha256: Some(hash), ..
+            }) = &zip.zip
+            {
+                let place = || (checked.place.clone(), false);
+                let (_, wanted) = hashes.entry(hash.clone()).or_insert_with(place);
+                *wanted |= zip.log.report.is_none();
+            }
+            note_hashes(&zip.inside.children, hashes);
+        }
+    }
+}
+
+/// Gives each zip without a log the one with its hash.
+fn hand_out(items: &mut [Checked], logs: &HashMap<String, LogReport>) {
+    for checked in items {
+        if let Item::Zip(zip) = &mut checked.item {
+            if zip.log.report.is_none()
+                && let Ok(report) = &zip.zip
+                && let Some(hash) = &report.sha256
+            {
+                zip.log.report = logs.get(hash).cloned();
+            }
+            hand_out(&mut zip.inside.children, logs);
+        }
+    }
 }
 
 struct Run<'p> {
@@ -687,6 +821,45 @@ impl Run<'_> {
         if !self.skipped.contains(&line) {
             self.skipped.push(line);
         }
+    }
+
+    /// Pairs the logs that no zip has with the zips that they describe.
+    fn pair_by_hash(&mut self, items: &mut Vec<Checked>) {
+        let mut hashes = HashMap::new();
+        note_hashes(items, &mut hashes);
+        let mut logs = HashMap::new();
+        self.take_logs(items, &hashes, &mut logs);
+        hand_out(items, &logs);
+    }
+
+    /// Takes out the lone logs whose hash is that of a zip.
+    fn take_logs(
+        &mut self,
+        items: &mut Vec<Checked>,
+        hashes: &HashMap<String, (String, bool)>,
+        logs: &mut HashMap<String, LogReport>,
+    ) {
+        items.retain_mut(|checked| {
+            let log = match &mut checked.item {
+                Item::Log { log, .. } => log,
+                Item::Zip(zip) => {
+                    self.take_logs(&mut zip.inside.children, hashes, logs);
+                    return true;
+                }
+            };
+            let hash = log.container_hash.as_ref().map(|h| h.to_ascii_lowercase());
+            let Some((hash, (zip, wanted))) = hash.and_then(|hash| hashes.get_key_value(&hash))
+            else {
+                return true;
+            };
+            if *wanted && !logs.contains_key(hash) {
+                logs.insert(hash.clone(), (**log).clone());
+            } else {
+                let reason = format!("its hash is that of `{zip}`, which already has a log");
+                self.skip(&checked.place, &reason);
+            }
+            false
+        });
     }
 
     fn read_log(&mut self, log: io::Result<impl Read>, place: &str) -> LogFile {
@@ -718,7 +891,7 @@ impl Run<'_> {
         place: &str,
         log: ZipLog,
         depth: u32,
-    ) -> CaptureReport {
+    ) -> Checked {
         let checked = zipcheck::check(src, self.quick, self.progress).and_then(|zip| {
             let overlap = |f: &Finding| f.code == OVERLAPPING_ENTRIES;
             let contents = if zip.findings.iter().any(overlap) {
@@ -732,12 +905,12 @@ impl Run<'_> {
             Ok(checked) => checked,
             Err(error) => return self.unreadable(name, place, log, &error),
         };
-        self.report_zip(zip, contents.as_ref(), name, place, log, depth)
+        self.look_inside(zip, contents.as_ref(), name, place, log, depth)
     }
 
-    /// Reports on a zip whose integrity was checked. `contents` is `None` when
+    /// Reads the logs and zips in a zip whose integrity was checked. `contents` is `None` when
     /// its directory cannot be read, or when its entries overlap.
-    fn report_zip(
+    fn look_inside(
         &mut self,
         zip: ZipReport,
         contents: Option<&Contents>,
@@ -745,68 +918,23 @@ impl Run<'_> {
         place: &str,
         log: ZipLog,
         depth: u32,
-    ) -> CaptureReport {
-        let ZipLog {
-            report: mut log,
-            mut problem,
-        } = log;
-        if let Some(contents) = contents
-            && zip.is_capture
-            && log.is_none()
-        {
-            let embedded = self.embedded_log(contents, place);
-            log = embedded.report;
-            problem = problem.or(embedded.problem);
-        }
-        // Without a directory, nobody can tell whether it is a capture.
-        let may_be_capture = zip.is_capture || zip.state == ZipState::Damaged;
-        problem = problem.filter(|problem| may_be_capture || !problem.may_be_unrelated());
-        let Inside {
-            children,
-            holds_extracted,
-        } = contents
+    ) -> Checked {
+        let embedded = match contents {
+            Some(contents) if zip.is_capture && log.report.is_none() => {
+                self.embedded_log(contents, place)
+            }
+            _ => ZipLog::default(),
+        };
+        let inside = contents
             .map(|contents| self.check_inside(contents, zip.is_capture, place, depth))
             .unwrap_or_default();
-
-        let mut diagnosis = diagnose(Some(&zip), log.as_ref());
-        // A warning's own conclusion is kept: it gives the reason.
-        let plain = diagnosis.verdict == Verdict::Pass && !zip.is_capture && log.is_none();
-        if plain {
-            diagnosis.conclusion = if children.is_empty() {
-                "The zip is intact. It is not a Velociraptor capture.".to_string()
-            } else {
-                "The zip is intact.".to_string()
-            };
-        }
-        if let Some(problem) = &problem {
-            if diagnosis.verdict == Verdict::Pass && zip.is_capture {
-                // The usual text would say that there is no log.
-                diagnosis.conclusion = "The zip is intact.".to_string();
-            }
-            problem.add_to(&mut diagnosis);
-        }
-        if let Some(worst) = worst(&children) {
-            diagnosis.verdict = diagnosis.verdict.max(worst);
-            let mut counts = Counts::default();
-            counts.add(&children);
-            diagnosis.conclusion += &counts.sentence();
-        }
-        if holds_extracted {
-            diagnosis.verdict = diagnosis.verdict.max(Verdict::Warn);
-            diagnosis.actions.push(GET_ORIGINAL.to_string());
-            if plain && children.is_empty() && problem.is_none() {
-                diagnosis.conclusion = format!("The zip is intact, but it {HOLDS_EXTRACTED}");
-            } else {
-                diagnosis.conclusion += &format!(" It {HOLDS_EXTRACTED}");
-            }
-        }
-        CaptureReport {
-            name,
-            zip: Some(zip),
+        let zip = CheckedZip {
+            zip: Ok(zip),
             log,
-            diagnosis,
-            children,
-        }
+            embedded,
+            inside,
+        };
+        Checked::zip(name, place, zip)
     }
 
     /// Reads the `log.json` of a capture.
@@ -937,7 +1065,9 @@ impl Run<'_> {
             if !paired.contains(member.path)
                 && let Some(LogFile::Log(log)) = logs.remove(member.path)
             {
-                children.push((member.path, lone_log(member.entry.name(), *log, None)));
+                let place = format!("{place}/{}", member.path);
+                let log = Checked::log(member.entry.name(), place, log, None);
+                children.push((member.path, log));
             }
         }
         children.sort_by_key(|(path, _)| *path);
@@ -971,8 +1101,9 @@ impl Run<'_> {
         place: &str,
         log: ZipLog,
         depth: u32,
-    ) -> CaptureReport {
+    ) -> Checked {
         let name = member.entry.name();
+        let place = format!("{place}/{}", member.path);
         let obstacle = if member.entry.is_encrypted() {
             "encrypted inside another zip"
         } else if !member.entry.is_stored() {
@@ -980,11 +1111,11 @@ impl Run<'_> {
         } else if depth > MAX_NESTING {
             "inside too many other zips"
         } else {
-            let place = format!("{place}/{}", member.path);
             return match contents.raw(member.entry) {
                 Ok(Some(src)) => self.check_zip(&src, name, &place, log, depth),
-                Ok(None) => unchecked(
+                Ok(None) => Checked::unread_zip(
                     name,
+                    &place,
                     log,
                     Verdict::Fail,
                     "The zip was not checked because the zip around it is damaged at this file.",
@@ -993,8 +1124,9 @@ impl Run<'_> {
                 Err(error) => self.unreadable(name, &place, log, &error),
             };
         };
-        unchecked(
+        Checked::unread_zip(
             name,
+            &place,
             log,
             Verdict::Warn,
             &format!(
@@ -1005,16 +1137,11 @@ impl Run<'_> {
     }
 
     /// Notes the error, and reports the zip as not checked.
-    fn unreadable(
-        &mut self,
-        name: String,
-        place: &str,
-        log: ZipLog,
-        error: &io::Error,
-    ) -> CaptureReport {
+    fn unreadable(&mut self, name: String, place: &str, log: ZipLog, error: &io::Error) -> Checked {
         self.error(place, error);
-        unchecked(
+        Checked::unread_zip(
             name,
+            place,
             log,
             Verdict::Warn,
             "The zip was not checked because it could not be read.",
@@ -1023,40 +1150,154 @@ impl Run<'_> {
     }
 }
 
-/// Reports a log without its zip. `beside` names a zip that lies beside the log
-/// but was not checked.
-fn lone_log(name: String, log: LogReport, beside: Option<&str>) -> CaptureReport {
-    CaptureReport {
-        name,
-        zip: None,
-        diagnosis: without_zip(Some(&log), beside.map(clean).as_deref()),
-        log: Some(log),
-        children: Vec::new(),
+impl Checked {
+    fn zip(name: String, place: &str, zip: CheckedZip) -> Self {
+        Self {
+            name,
+            place: place.to_string(),
+            item: Item::Zip(Box::new(zip)),
+        }
+    }
+
+    /// A zip that exists but was not checked.
+    fn unread_zip(
+        name: String,
+        place: &str,
+        log: ZipLog,
+        verdict: Verdict,
+        conclusion: &str,
+        action: &str,
+    ) -> Self {
+        let diagnosis = Diagnosis {
+            verdict,
+            conclusion: conclusion.to_string(),
+            actions: vec![action.to_string()],
+        };
+        let zip = CheckedZip {
+            zip: Err(diagnosis),
+            log,
+            embedded: ZipLog::default(),
+            inside: Inside::default(),
+        };
+        Self::zip(name, place, zip)
+    }
+
+    fn log(name: String, place: String, log: Box<LogReport>, beside: Option<String>) -> Self {
+        let item = Item::Log { log, beside };
+        Self { name, place, item }
+    }
+
+    fn report(self, left: Left) -> CaptureReport {
+        match self.item {
+            Item::Zip(zip) => zip.report(self.name, left),
+            Item::Log { log, beside } => {
+                let beside = beside.as_deref().map(clean);
+                let zip = match &beside {
+                    Some(name) => ZipOfLog::Beside(name),
+                    None if left.zips => ZipOfLog::Unmatched { quick: left.quick },
+                    None => ZipOfLog::Missing,
+                };
+                CaptureReport {
+                    name: self.name,
+                    zip: None,
+                    diagnosis: without_zip(Some(&log), zip),
+                    log: Some(*log),
+                    children: Vec::new(),
+                }
+            }
+        }
     }
 }
 
-/// The report of a zip that exists but was not checked.
-fn unchecked(
-    name: String,
-    log: ZipLog,
-    verdict: Verdict,
-    conclusion: &str,
-    action: &str,
-) -> CaptureReport {
-    let mut diagnosis = Diagnosis {
-        verdict,
-        conclusion: conclusion.to_string(),
-        actions: vec![action.to_string()],
-    };
-    if let Some(problem) = &log.problem {
-        problem.add_to(&mut diagnosis);
+impl CheckedZip {
+    /// Whether a separate log for this zip can be expected.
+    fn may_be_capture(&self) -> bool {
+        match &self.zip {
+            Ok(zip) => zip.is_capture || (zip.state == ZipState::Damaged && zip.entries == 0),
+            Err(_) => true,
+        }
     }
-    CaptureReport {
-        name,
-        zip: None,
-        log: log.report,
-        diagnosis,
-        children: Vec::new(),
+
+    fn report(self, name: String, left: Left) -> CaptureReport {
+        let is_unmatched = self.log.is_missing() && left.logs && self.may_be_capture();
+        let ZipLog {
+            report: mut log,
+            mut problem,
+        } = self.log;
+        let zip = match self.zip {
+            Ok(zip) => zip,
+            Err(mut diagnosis) => {
+                if let Some(problem) = &problem {
+                    problem.add_to(&mut diagnosis);
+                }
+                return CaptureReport {
+                    name,
+                    zip: None,
+                    log,
+                    diagnosis,
+                    children: Vec::new(),
+                };
+            }
+        };
+        if log.is_none() {
+            log = self.embedded.report;
+            problem = problem.or(self.embedded.problem);
+        }
+        // Without a directory, nobody can tell whether it is a capture.
+        let may_be_capture = zip.is_capture || zip.state == ZipState::Damaged;
+        problem = problem.filter(|problem| may_be_capture || !problem.may_be_unrelated());
+        let Inside {
+            children,
+            holds_extracted,
+        } = self.inside;
+        let children: Vec<_> = children
+            .into_iter()
+            .map(|child| child.report(left))
+            .collect();
+
+        let mut diagnosis = if is_unmatched && problem.is_none() {
+            diagnose_unmatched(&zip, log.as_ref())
+        } else {
+            diagnose(Some(&zip), log.as_ref())
+        };
+        // A warning's own conclusion is kept: it gives the reason.
+        let plain = diagnosis.verdict == Verdict::Pass && !zip.is_capture && log.is_none();
+        if plain {
+            diagnosis.conclusion = if children.is_empty() {
+                "The zip is intact. It is not a Velociraptor capture.".to_string()
+            } else {
+                "The zip is intact.".to_string()
+            };
+        }
+        if let Some(problem) = &problem {
+            if diagnosis.verdict == Verdict::Pass && zip.is_capture {
+                // The usual text would say that there is no log.
+                diagnosis.conclusion = "The zip is intact.".to_string();
+            }
+            problem.add_to(&mut diagnosis);
+        }
+        if let Some(worst) = worst(&children) {
+            diagnosis.verdict = diagnosis.verdict.max(worst);
+            let mut counts = Counts::default();
+            counts.add(&children);
+            diagnosis.conclusion += &counts.sentence();
+        }
+        if holds_extracted {
+            diagnosis.verdict = diagnosis.verdict.max(Verdict::Warn);
+            diagnosis.actions.push(GET_ORIGINAL.to_string());
+            if plain && children.is_empty() && problem.is_none() {
+                diagnosis.conclusion = format!("The zip is intact, but it {HOLDS_EXTRACTED}");
+            } else {
+                diagnosis.conclusion += &format!(" It {HOLDS_EXTRACTED}");
+            }
+        }
+        CaptureReport {
+            name,
+            zip: Some(zip),
+            log,
+            diagnosis,
+            children,
+        }
     }
 }
 
@@ -1150,7 +1391,9 @@ mod tests {
         };
         let name = "C.zip".to_string();
         let log = ZipLog::default();
-        let report = run.report_zip(zip, contents.as_ref(), name, "C.zip", log, 0);
+        let report = run
+            .look_inside(zip, contents.as_ref(), name, "C.zip", log, 0)
+            .report(Left::default());
         assert_eq!(report.diagnosis.verdict, Verdict::Warn);
         assert_eq!(
             report.diagnosis.conclusion,
