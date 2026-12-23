@@ -111,6 +111,12 @@ fn partial(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
 fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     let (mut conclusion, actions) = match log {
         _ if let Some(bad) = bad_entries(zip) => damaged_entries(zip, bad, log),
+        Some(log) if changed_after_logged(zip, log) => {
+            let (mut conclusion, mut actions) = damaged_after_collection(log);
+            conclusion += &also_stated(log);
+            actions.extend(re_collect_if_same(log));
+            (conclusion, actions)
+        }
         Some(log) if log.out_of_space => stated_cause(disk_full(log)),
         Some(log) if let Some(problem) = critical(log) => stated_cause(problem),
         Some(log) if hashes_match(zip, log) == Some(true) => (
@@ -121,7 +127,6 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
             format!("The zip is damaged, and the log stops before the collection finished. The likely cause is that the collection was interrupted by {STOPPED_CAUSES}."),
             vec![re_collect_elsewhere(log)],
         ),
-        Some(log) if hashes_match(zip, log) == Some(false) => damaged_after_collection(log),
         Some(log) if log.completion == Completion::Complete || log.container_hash.is_some() => (
             "The collection finished, but the zip is damaged. It was likely damaged after collection, but this could not be confirmed.".to_string(),
             vec![re_copy(log)],
@@ -190,10 +195,11 @@ fn damaged_entries(
     };
 
     if let Some(log) = log {
-        let full = log.out_of_space.then(|| disk_full(log));
-        for problem in full.into_iter().chain(critical(log)) {
-            conclusion += &format!(" Also, {}.", problem.clause);
-            for action in problem.actions {
+        conclusion += &also_stated(log);
+        if !split && changed_after_logged(zip, log) {
+            actions.extend(re_collect_if_same(log));
+        } else {
+            for action in stated(log).flat_map(|problem| problem.actions) {
                 // The command is given once.
                 if !(action.contains(RE_COLLECT_COMMAND)
                     && actions.iter().any(|a| a.contains(RE_COLLECT_COMMAND)))
@@ -254,6 +260,53 @@ fn re_copy(log: &LogReport) -> String {
         "Before re-collecting, compare the SHA-256 of the endpoint's copy with the SHA-256 of your copy. If they are the same, the endpoint's copy is damaged too and you need to re-collect.".to_string()
     };
     format!("Re-copy the zip from the endpoint. {check}")
+}
+
+/// Whether the collection finished, and the zip is not the file it wrote.
+fn changed_after_logged(zip: &ZipReport, log: &LogReport) -> bool {
+    hashes_match(zip, log) == Some(false) && log.completion != Completion::StoppedEarly
+}
+
+/// Every cause the log states, the surest first.
+fn stated(log: &LogReport) -> impl Iterator<Item = Problem> {
+    let full = log.out_of_space.then(|| disk_full(log));
+    full.into_iter().chain(critical(log))
+}
+
+/// A sentence for each cause the log states.
+fn also_stated(log: &LogReport) -> String {
+    stated(log)
+        .map(|problem| format!(" Also, {}.", problem.clause))
+        .collect()
+}
+
+/// What to do about the causes the log states if a new copy shows that the zip
+/// was not damaged later. A full disk can itself make the hash differ.
+fn re_collect_if_same(log: &LogReport) -> Vec<String> {
+    const LEAD: &str = "If the endpoint's copy has the same hash as this file, re-collect:";
+    const FREE_MEMORY: &str = "close other programs on the endpoint first to free memory. If it fails again, collect fewer artifacts at a time.";
+    let memory = has_critical(log, "memory-limit");
+    if log.out_of_space {
+        let mut actions = vec![re_collect(LEAD, Some(log))];
+        if memory {
+            actions.push(format!("If you re-collect, {FREE_MEMORY}"));
+        }
+        actions
+    } else if memory {
+        vec![format!("{LEAD} {FREE_MEMORY}")]
+    } else if critical(log).is_some() {
+        vec![format!(
+            "{LEAD} start the collection again, then run this check on the new capture."
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn has_critical(log: &LogReport, code: &str) -> bool {
+    log.findings
+        .iter()
+        .any(|f| f.severity == Severity::Critical && f.code == code)
 }
 
 fn stated_cause(problem: Problem) -> (String, Vec<String>) {
@@ -369,18 +422,10 @@ fn disk_full(log: &LogReport) -> Problem {
 /// What the log states went wrong, besides a full disk. A memory limit comes
 /// first because it has the more useful advice.
 fn critical(log: &LogReport) -> Option<Problem> {
-    let mut memory = false;
-    let mut other = None;
-    for finding in &log.findings {
-        if finding.severity != Severity::Critical || finding.code == "out-of-space" {
-            continue;
-        }
-        if finding.code == "memory-limit" {
-            memory = true;
-        } else {
-            other.get_or_insert(&finding.title);
-        }
-    }
+    let memory = has_critical(log, "memory-limit");
+    let other = log.findings.iter().find(|f| {
+        f.severity == Severity::Critical && !matches!(f.code, "out-of-space" | "memory-limit")
+    });
 
     let mut clauses = Vec::new();
     let mut actions = Vec::new();
@@ -388,7 +433,7 @@ fn critical(log: &LogReport) -> Option<Problem> {
         clauses.push("the log says the memory limit was reached".to_string());
         actions.push("Close other programs on the endpoint to free memory, then re-collect. If it fails again, collect fewer artifacts at a time.".to_string());
     }
-    if let Some(title) = other {
+    if let Some(Finding { title, .. }) = other {
         clauses.push(format!("the log reports a critical problem: {title}"));
         actions.push(if memory {
             "After re-collecting, run this check on the new capture.".to_string()

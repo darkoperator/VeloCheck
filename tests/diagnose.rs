@@ -321,6 +321,8 @@ fn damaged_with_log_that_stopped_early_fails() {
 fn damaged_with_full_disk_says_so_as_fact() {
     for log in [
         full_disk(log(StoppedEarly, None)),
+        full_disk(log(StoppedEarly, Some(OTHER_HASH))),
+        full_disk(log(Complete, None)),
         full_disk(good_log()),
         with(full_disk(good_log()), Severity::Critical, "memory-limit"),
     ] {
@@ -329,6 +331,57 @@ fn damaged_with_full_disk_says_so_as_fact() {
         assert!(!format!("{d:?}").contains("likely"), "{d:?}");
         advises(&d, COMMAND);
     }
+}
+
+const AFTER_COLLECTION: &str = "The collection finished, but the zip is damaged and no longer matches the log. It was likely damaged after collection.";
+const RE_COPY: &str = "Re-copy the zip from the endpoint. Before re-collecting, compare the SHA-256 of the endpoint's copy with the log's `Container hash`. If the endpoint's copy does not match the log either, re-collect.";
+const IF_SAME_HASH: &str = "If the endpoint's copy has the same hash as this file, re-collect:";
+
+#[test]
+fn different_hash_comes_before_the_cause_the_log_states() {
+    let differs = || log(Complete, Some(OTHER_HASH));
+    let starved = "close other programs on the endpoint first to free memory. If it fails again, collect fewer artifacts at a time.";
+    for (log, says, re_collect) in [
+        (
+            full_disk(differs()),
+            "Also, the log says disk full: the collection ran out of space.",
+            format!("`{COMMAND}` {EXAMPLE_NOTE}"),
+        ),
+        (
+            with(differs(), Severity::Critical, "crash"),
+            "Also, the log reports a critical problem: Title of crash.",
+            "start the collection again, then run this check on the new capture.".to_string(),
+        ),
+        (
+            with(differs(), Severity::Critical, "memory-limit"),
+            "Also, the log says the memory limit was reached.",
+            starved.to_string(),
+        ),
+    ] {
+        for zip in [zip(Damaged), bad_entries(2, &[])] {
+            let d = check(Some(&zip), Some(&log), Fail);
+            assert_eq!(d.conclusion, format!("{AFTER_COLLECTION} {says}"));
+            assert_eq!(
+                d.actions,
+                [RE_COPY.to_string(), format!("{IF_SAME_HASH} {re_collect}")]
+            );
+        }
+    }
+    // Each cause is named, and the command is given once.
+    let both = with(full_disk(differs()), Severity::Critical, "memory-limit");
+    let d = check(Some(&zip(Damaged)), Some(&both), Fail);
+    says(&d, "disk full");
+    says(&d, "memory limit");
+    assert_eq!(d.actions.len(), 3, "{d:?}");
+    advises(&d, "close other programs");
+}
+
+#[test]
+fn split_file_with_different_hash_keeps_the_full_disk_advice() {
+    let log = full_disk(log(Complete, Some(OTHER_HASH)));
+    let d = check(Some(&split()), Some(&log), Fail);
+    advises(&d, "Re-collect to a drive with more free space:");
+    never_advises(&d, IF_SAME_HASH);
 }
 
 #[test]

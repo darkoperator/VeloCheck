@@ -112,17 +112,29 @@ never write one use their own completion message.
 |---|---|---|---|
 | Intact | Complete, hash matches | Pass | None |
 | Intact | Hash differs | Warning: log may be from another run, or the zip changed | Confirm the pair; get the original |
-| Damaged | Complete, hash differs | Probably damaged after collection | Re-copy from the endpoint and compare hashes before re-collecting |
+| Damaged | Complete, hash differs | Likely damaged after collection; then "Also, the log says ..." for any cause it states | Re-copy from the endpoint and compare hashes before re-collecting. For a stated cause, re-collect if the endpoint's copy has the same hash as this file |
 | Damaged files, directory readable; split files or hash matches | Any | Likely a failed write to the output drive during collection | Do not rely on the listed files; re-collect them to a different drive |
 | Damaged files, directory readable; not split, no hash to compare | Any | Not known whether during collection or copying | Ask for the `.log` or a fresh copy |
 | Damaged | Stops early | Collection interrupted: likely full disk, removed drive or killed process | Re-collect to a drive with more space |
-| Damaged | States out of space | Disk full (confirmed) | Re-collect with new output and temp folders |
+| Damaged | States out of space; no hash to compare, equal hash, or stops early | Disk full (confirmed) | Re-collect with new output and temp folders |
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
 | Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
 | Intact | Only the one inside the zip | Pass; says there is no separate `.log`, so the hash could not be compared | None |
 
-With damaged files and a readable directory, a log that stops early or states a
-cause is named as well. If the hash differs, the "after collection" row applies.
+For a damaged zip the first cause that applies leads:
+
+1. Damaged files with a readable directory (their two rows). A log that stops
+   early or states a cause is named as well. If the hash differs, the "after
+   collection" row applies.
+2. The hash differs and the log is complete: damaged after collection. A stated
+   cause comes second. A full disk can itself make the hash differ, so the copy
+   is only "likely" at fault.
+3. A cause the log states: full disk, then memory limit or crash.
+4. The hash matches: damaged when it was written.
+5. The log stops early: collection interrupted.
+6. The log is complete without a hash to compare: likely damaged after
+   collection, not confirmed.
+7. Otherwise the cause is unknown.
 
 The disk-space recommendation prints:
 
