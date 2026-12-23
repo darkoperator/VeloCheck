@@ -1,0 +1,93 @@
+# VeloCheck
+
+VeloCheck tells you whether a Velociraptor capture is usable before you analyze it. It checks the capture zip and its
+`.log`, shows problems in color, and recommends what to do next. It never changes the files it checks.
+
+It checks:
+
+- **The zip**: its directory, and the contents of every file in it.
+- **The hash**: the zip's SHA-256 against the `Container hash` in the log.
+- **The log**: whether the collection finished, and messages about full disks, crashes, timeouts and files that could
+  not be collected.
+
+A log is matched to its zip by file name. Without one, VeloCheck uses the `log.json` inside the zip.
+
+## Build
+
+You need Rust 1.95 or later.
+
+    cargo build --release
+
+The program is `target/release/velocheck`. Copy it anywhere on your `PATH`; it needs no other files.
+
+## Use
+
+    velocheck Collection-HOST01.zip
+    velocheck captures/
+
+You can give zips, logs and folders. Folders are searched with their subfolders.
+
+| Flag | Effect |
+|---|---|
+| `--quick` | Check only the zip's structure. The result is "not fully verified". |
+| `--verbose` | Also show harmless messages, and up to 100 examples of each finding. |
+| `--json` | Print machine-readable JSON. |
+| `--no-color` | No colors. `NO_COLOR` and redirected output do the same. |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | All passed |
+| 1 | Warnings, or only partly verified |
+| 2 | At least one failed |
+| 3 | VeloCheck could not run, could not read an input, or found nothing to check |
+
+`SKIPPED` items, such as symbolic links and the evidence in extracted captures, do not change the exit code. Scripts
+should read them from `skipped` in the `--json` output.
+
+## Results
+
+**PASS**: the zip is intact and nothing important was found. If there is no `.log`, the result says that the hash could
+not be compared.
+
+**WARN**: usable, but read the reason first. Common ones:
+
+| Cause | What to do |
+|---|---|
+| Some files were not collected or parsed, or a step timed out | Review the listed files, and re-collect only what matters. |
+| The hash differs from the log's, but the zip is intact | Check that the zip and the log are from the same run. |
+| The log stops early | Get the complete log from the endpoint. |
+| Some file names are repeated | Extract with a tool that can keep every copy. |
+| Encrypted files, or `--quick` | Decrypt them and check the result, or run without `--quick`. |
+
+**FAIL**: the zip is damaged. Main causes:
+
+| Cause | How it looks | What to do |
+|---|---|---|
+| Cut off during collection | The end of the zip is missing, and the log stops early or says that the disk is full | Re-collect to a drive with more space. |
+| Damaged after collection | The log shows a finished collection, but the hash differs | Copy the zip from the endpoint again. Compare hashes before you re-collect. |
+| Files split by a failed write | Damaged files appear twice under the same name, often with a matching hash | Re-collect those files to a different drive. |
+
+For a split file, the zip holds a damaged first piece and then the rest of the data under the same name. **Extracting
+overwrites one piece with the other**, so do not rely on an extracted copy: it can look normal.
+
+To re-collect to another drive, VeloCheck suggests:
+
+    Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\
+
+`E:` is an example. The zip is written to the output folder, so changing only the temp folder may not help.
+
+A cause that the log does not state is always called "likely". Error messages that VeloCheck does not know are shown as
+"Unrecognized error message".
+
+## What it does not do
+
+It does not repair or extract zips, decrypt files, or analyze evidence.
+
+## Limits
+
+- "Intact" means that the zip's directory and every file in it were verified. It does not mean that everything you
+  wanted was collected.
+- A zip inside another zip is checked only if it is stored there without encryption or compression. If not, VeloCheck
+  says so: extract it, then check it.
+- The re-collect command comes from Velociraptor's source code and help text. It has not been tried on Windows.
+- VeloCheck has been tested only on macOS.

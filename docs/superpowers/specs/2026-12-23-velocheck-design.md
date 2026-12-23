@@ -40,7 +40,7 @@ unknowingly or re-collects when a fresh copy would do.
 
     velocheck <file-or-folder>...   zips, logs, or folders (searched recursively)
       --quick      structure only; result is "not fully verified"
-      --verbose    show every matching log line, including harmless ones
+      --verbose    also show harmless messages, and up to 100 examples per finding
       --json       machine-readable output
       --no-color   also honors NO_COLOR and non-terminal output
 
@@ -65,6 +65,13 @@ bundle seen so far. A compressed inner zip is reported as "not checked: extract
 it and run again", never silently skipped. Zips that are not Velociraptor
 captures get integrity checks only.
 
+A name that appears more than once is a warning, because extracting can overwrite
+one copy with another. If a copy is damaged, it is reported as a split file.
+
+Extracted captures are not checked, since nothing can be compared with the
+collector's hash. Their evidence is listed as skipped, which does not change the
+exit code.
+
 ## Logs
 
 Three formats:
@@ -87,7 +94,9 @@ message text:
 | Info | cyan | output folder, temp folder, host, duration, file counts |
 | Harmless | dim, counted only | access denied on protected processes, switch to temp-file backing |
 
-Repeated messages are grouped with a count and one example. Severity is always
+Repeated messages are grouped with a count. Findings about files list up to 10 of
+them, and other findings show one example. Up to 100 distinct examples are kept
+for `--verbose` and `--json`. Severity is always
 printed as a word too, so color is never the only signal. Control characters in
 log text are stripped before printing, because logs are untrusted input.
 
@@ -104,10 +113,16 @@ never write one use their own completion message.
 | Intact | Complete, hash matches | Pass | None |
 | Intact | Hash differs | Warning: log may be from another run, or the zip changed | Confirm the pair; get the original |
 | Damaged | Complete, hash differs | Probably damaged after collection | Re-copy from the endpoint and compare hashes before re-collecting |
+| Damaged files, directory readable; split files or hash matches | Any | Likely a failed write to the output drive during collection | Do not rely on the listed files; re-collect them to a different drive |
+| Damaged files, directory readable; not split, no hash to compare | Any | Not known whether during collection or copying | Ask for the `.log` or a fresh copy |
 | Damaged | Stops early | Collection interrupted: likely full disk, removed drive or killed process | Re-collect to a drive with more space |
 | Damaged | States out of space | Disk full (confirmed) | Re-collect with new output and temp folders |
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
-| Intact | Has file errors | Pass with gaps | List what is missing |
+| Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
+| Intact | Only the one inside the zip | Pass; says there is no separate `.log`, so the hash could not be compared | None |
+
+With damaged files and a readable directory, a log that stops early or states a
+cause is named as well. If the hash differs, the "after collection" row applies.
 
 The disk-space recommendation prints:
 
