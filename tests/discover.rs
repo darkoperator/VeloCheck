@@ -1298,3 +1298,26 @@ fn siblings_of_an_encrypted_data_zip_are_checked() {
     assert!(only(&report).children.is_empty());
     assert_eq!(only(&report).diagnosis.verdict, Warn);
 }
+
+#[test]
+fn zips_inside_a_zip_with_overlapping_entries_are_not_opened() {
+    let inner = stored_zip(CAPTURE);
+    let mut outer = stored_zip(&[("C1.zip", &inner), ("C2.zip", b"")]);
+    // Both directory entries now point at the first one's data.
+    let headers = common::positions(&outer, b"PK\x01\x02");
+    let [first, second] = headers[headers.len() - 2..] else {
+        unreachable!()
+    };
+    let same = outer[first..second].to_vec();
+    outer[second..second + same.len()].copy_from_slice(&same);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "all.zip", &outer);
+    for quick in [false, true] {
+        let report = check_with(&[&path], quick);
+        let capture = only(&report);
+        assert_eq!(capture.diagnosis.verdict, Fail);
+        assert!(capture.children.is_empty());
+        let conclusion = &capture.diagnosis.conclusion;
+        assert!(conclusion.contains("not checked"), "{conclusion}");
+    }
+}

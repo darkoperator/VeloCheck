@@ -418,7 +418,12 @@ fn warning_lines(report: &RunReport, verbose: bool) -> Vec<String> {
         .collect()
 }
 
-const ZIP_CODES: [&str; 3] = ["bad-entry", "split-file", "duplicate-names"];
+const ZIP_CODES: [&str; 4] = [
+    "overlapping-entries",
+    "bad-entry",
+    "split-file",
+    "duplicate-names",
+];
 const LOG_CODES: [&str; 3] = ["file-not-collected", "file-not-parsed", "file-not-scanned"];
 
 #[test]

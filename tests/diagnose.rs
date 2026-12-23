@@ -752,3 +752,26 @@ fn intact_with_repeated_names_warns_about_extracting() {
     assert_eq!(d.actions.len(), 1);
     advises(&d, "share a name");
 }
+
+#[test]
+fn overlapping_entries_are_not_blamed_on_the_disk() {
+    let zip = zip_with(Damaged, &["overlapping-entries"]);
+    let overlap = "Entries in the zip overlap, so its contents were not checked. The zip is damaged, or was made to mislead or overload tools.";
+    let same = format!("{overlap} It matches the log's hash, so copying it again will not help.");
+    for (log, conclusion, action) in [
+        (None, overlap, "Copy it again from the endpoint"),
+        (
+            Some(log(Complete, Some(OTHER_HASH))),
+            overlap,
+            "Copy it again from the endpoint",
+        ),
+        (Some(good_log()), &*same, "Re-collect"),
+    ] {
+        let d = check(Some(&zip), log.as_ref(), Fail);
+        assert_eq!(d.conclusion, conclusion);
+        assert_eq!(d.actions.len(), 2, "{d:?}");
+        advises(&d, "Do not extract this zip.");
+        advises(&d, action);
+        assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+    }
+}

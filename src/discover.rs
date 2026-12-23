@@ -10,9 +10,9 @@ use walkdir::WalkDir;
 
 use crate::diagnose::{diagnose, without_zip};
 use crate::log::{self, parse::clean};
-use crate::model::{Diagnosis, LogReport, Verdict, ZipReport, ZipState};
+use crate::model::{Diagnosis, Finding, LogReport, Verdict, ZipReport, ZipState};
 use crate::source::{Source, is_read_failure};
-use crate::zipcheck::{self, Contents, Entry};
+use crate::zipcheck::{self, Contents, Entry, OVERLAPPING_ENTRIES};
 
 /// How many zips deep to look inside a zip.
 const MAX_NESTING: u32 = 4;
@@ -719,8 +719,15 @@ impl Run<'_> {
         log: ZipLog,
         depth: u32,
     ) -> CaptureReport {
-        let checked = zipcheck::check(src, self.quick, self.progress)
-            .and_then(|zip| Ok((zip, Contents::open(src)?)));
+        let checked = zipcheck::check(src, self.quick, self.progress).and_then(|zip| {
+            let overlap = |f: &Finding| f.code == OVERLAPPING_ENTRIES;
+            let contents = if zip.findings.iter().any(overlap) {
+                None
+            } else {
+                Contents::open(src)?
+            };
+            Ok((zip, contents))
+        });
         let (zip, contents) = match checked {
             Ok(checked) => checked,
             Err(error) => return self.unreadable(name, place, log, &error),
@@ -729,7 +736,7 @@ impl Run<'_> {
     }
 
     /// Reports on a zip whose integrity was checked. `contents` is `None` when
-    /// its directory cannot be read.
+    /// its directory cannot be read, or when its entries overlap.
     fn report_zip(
         &mut self,
         zip: ZipReport,

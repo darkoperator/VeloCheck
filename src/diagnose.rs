@@ -5,6 +5,7 @@
 use crate::model::{
     Completion, Diagnosis, Finding, LogReport, Severity, Verdict, ZipReport, ZipState,
 };
+use crate::zipcheck::OVERLAPPING_ENTRIES;
 
 /// Log findings that leave holes in an otherwise finished collection.
 const GAP_CODES: [&str; 6] = [
@@ -110,6 +111,7 @@ fn partial(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
 /// The first cause that applies wins, from the surest to the least sure.
 fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     let (mut conclusion, actions) = match log {
+        _ if has(zip, OVERLAPPING_ENTRIES) => overlapping(zip, log),
         _ if let Some(bad) = bad_entries(zip) => damaged_entries(zip, bad, log),
         Some(log) if changed_after_logged(zip, log) => {
             let (mut conclusion, mut actions) = damaged_after_collection(log);
@@ -147,6 +149,20 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
         conclusion,
         actions,
     }
+}
+
+/// Explains a zip whose contents could not be checked at all.
+fn overlapping(zip: &ZipReport, log: Option<&LogReport>) -> (String, Vec<String>) {
+    let mut conclusion = "Entries in the zip overlap, so its contents were not checked. The zip is damaged, or was made to mislead or overload tools.".to_string();
+    let next = if log.is_some_and(|log| hashes_match(zip, log) == Some(true)) {
+        conclusion += " It matches the log's hash, so copying it again will not help.";
+        "Re-collect, then run this check on the new capture."
+    } else {
+        "Copy it again from the endpoint, then run this check on the new copy."
+    };
+    conclusion += &log.map(also_stated).unwrap_or_default();
+    let actions = vec!["Do not extract this zip.".to_string(), next.to_string()];
+    (conclusion, actions)
 }
 
 /// The finding for damaged entries, if the zip is otherwise whole.

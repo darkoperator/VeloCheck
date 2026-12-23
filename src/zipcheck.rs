@@ -33,6 +33,10 @@ const DEFLATE: u16 = 8;
 const DEFLATE64: u16 = 9;
 const ENCRYPTED_FLAG: u16 = 1;
 
+/// The code of the finding for entries that overlap. Nothing in such a zip may
+/// be read.
+pub const OVERLAPPING_ENTRIES: &str = "overlapping-entries";
+
 /// Members every collection has, whatever the Velociraptor version.
 const EXPECTED_MEMBERS: [&str; 2] = ["log.json", "uploads.json"];
 
@@ -48,7 +52,9 @@ pub fn check(src: &Source, quick: bool, progress: &(dyn Fn(u64) + Sync)) -> io::
     let mut sha256 = None;
     let mut damaged = HashSet::new();
     if quick {
-        if let Some(directory) = &directory {
+        if let Some(directory) = &directory
+            && !find_overlaps(directory, &nearest_data(directory), &mut findings)
+        {
             find_unverifiable(directory, &mut findings);
         }
         findings.push(finding(
@@ -443,18 +449,73 @@ fn report(tally: Tally, to: &mut Vec<Finding>) {
     }
 }
 
-/// Checks every entry, and reads all data that can be read. Returns the names
-/// of the damaged entries.
+/// Where the data of each entry starts at the earliest, going by the directory
+/// alone: a local header can hold more. `None` when it cannot be in the file.
+fn nearest_data(directory: &Directory) -> Vec<Option<u64>> {
+    let start = |entry: &Entry| {
+        let header = (LOCAL_HEADER + entry.name.len()) as u64;
+        let start = entry.offset.checked_add(header)?;
+        let end = start.checked_add(entry.compressed_size)?;
+        (end <= directory.start).then_some(start)
+    };
+    directory.entries.iter().map(start).collect()
+}
+
+/// Reports entries that start before the end of an earlier one. Real zips have
+/// none, and many entries that share data would make a small file take hours to
+/// check. `data` says where each entry's data starts; those without any are not
+/// read, so they are left out.
+///
+/// Returns whether there are any. The contents must not be read then.
+fn find_overlaps(directory: &Directory, data: &[Option<u64>], findings: &mut Vec<Finding>) -> bool {
+    let mut entries: Vec<(&Entry, u64)> = directory
+        .entries
+        .iter()
+        .zip(data)
+        .filter_map(|(entry, start)| Some((entry, (*start)?)))
+        .collect();
+    entries.sort_by_key(|(entry, _)| entry.offset);
+    let mut overlapping = Tally::new(
+        Severity::Critical,
+        OVERLAPPING_ENTRIES,
+        "Entries in the zip overlap",
+    );
+    let mut end = 0;
+    for (entry, data_start) in entries {
+        if entry.offset < end {
+            add_name(&mut overlapping, &entry.name);
+        }
+        end = end.max(data_start + entry.compressed_size);
+    }
+    let any = overlapping.finding.count > 0;
+    report(overlapping, findings);
+    any
+}
+
+/// Checks every entry, and reads all data that can be read, unless entries
+/// overlap. Returns the names of the damaged entries.
 fn check_entries<'a>(
     reader: &mut (impl Read + Seek),
     directory: &'a Directory,
     findings: &mut Vec<Finding>,
 ) -> io::Result<HashSet<&'a [u8]>> {
     let mut damaged = HashSet::new();
+    let data = directory
+        .entries
+        .iter()
+        .map(|entry| find_data(reader, entry, directory.start))
+        .collect::<io::Result<Vec<_>>>()?;
+    if find_overlaps(directory, &data, findings) {
+        return Ok(damaged);
+    }
     let mut bad = Tally::new(Severity::Critical, "bad-entry", "Damaged files in the zip");
     let mut buffer = vec![0; READ_SIZE];
-    for entry in &directory.entries {
-        if !entry_is_good(reader, entry, directory.start, &mut buffer)? {
+    for (entry, data_start) in directory.entries.iter().zip(data) {
+        let is_good = match data_start {
+            Some(start) => data_is_good(reader, entry, start, &mut buffer)?,
+            None => false,
+        };
+        if !is_good {
             add_name(&mut bad, &entry.name);
             damaged.insert(&*entry.name);
         }
@@ -487,20 +548,18 @@ fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
     report(unsupported, findings);
 }
 
-/// Whether nothing is wrong with the entry. For data that cannot be read, only
-/// its place in the file is checked; `find_unverifiable` reports those.
-fn entry_is_good(
+/// Whether nothing is wrong with the entry's data. `find_unverifiable` reports
+/// data that cannot be read.
+fn data_is_good(
     reader: &mut (impl Read + Seek),
     entry: &Entry,
-    directory_start: u64,
+    data_start: u64,
     buffer: &mut [u8],
 ) -> io::Result<bool> {
-    let Some(data_start) = find_data(reader, entry, directory_start)? else {
-        return Ok(false);
-    };
     if entry.is_encrypted() {
         return Ok(true);
     }
+    reader.seek(SeekFrom::Start(data_start))?;
     match entry.method {
         STORED => contents_match(&mut reader.take(entry.compressed_size), entry, buffer),
         DEFLATE => {
@@ -528,9 +587,8 @@ fn entry_is_good(
     }
 }
 
-/// Goes to the start of the entry's data, and returns it. Gives `None` when the
-/// local header does not belong to the entry, or when the data would run into
-/// the directory.
+/// Where the entry's data starts. Gives `None` when the local header does not
+/// belong to the entry, or when the data would run into the directory.
 ///
 /// Sizes and CRC are not compared: Velociraptor leaves them zero in the local
 /// header.
@@ -558,11 +616,7 @@ fn find_data(
     }
     let mut name = vec![0; name_len.into()];
     reader.read_exact(&mut name)?;
-    if *name != *entry.name {
-        return Ok(None);
-    }
-    reader.seek(SeekFrom::Start(data_start))?;
-    Ok(Some(data_start))
+    Ok((*name == *entry.name).then_some(data_start))
 }
 
 /// Reads `contents` to the end, and compares its size and CRC to the entry's.

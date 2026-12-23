@@ -52,7 +52,10 @@ Exit codes: 0 all passed, 1 warnings or partly verified, 2 any failed,
 1. Structure: is the end-of-archive directory present and readable? Zip64 must
    work. Captures over 20 GB are normal.
 2. SHA-256 of the file against `Container hash` in the external log.
-3. Read every entry and verify its CRC and size.
+3. Read every entry and verify its CRC and size. Entries that overlap are damage
+   (`overlapping-entries`), and then nothing in the zip is read: a tiny file could
+   otherwise run for hours. `--quick` makes the same check from the directory
+   alone.
 4. Expected members: `log.json`, `collection_context.json`, `uploads.json`.
    Older versions lack `client_info.json`, so its absence is not a fault.
 5. Encrypted content: check what is possible, report "partly verified".
@@ -117,11 +120,12 @@ never write one use their own completion message.
 | Damaged files, directory readable; not split, no hash to compare | Any | Not known whether during collection or copying | Ask for the `.log` or a fresh copy |
 | Damaged | Stops early | Collection interrupted: likely full disk, removed drive or killed process | Re-collect to a drive with more space |
 | Damaged | States out of space; no hash to compare, equal hash, or stops early | Disk full (confirmed) | Re-collect with new output and temp folders |
+| Entries overlap | Any | Damaged, or made to mislead tools; contents not checked | Do not extract it; copy it again, or re-collect if the hash matches |
 | Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
 | Intact | Has file errors | Warning: gaps in what was collected | List what is missing |
 | Intact | Only the one inside the zip | Pass; says there is no separate `.log`, so the hash could not be compared | None |
 
-For a damaged zip the first cause that applies leads:
+For any other damaged zip the first cause that applies leads:
 
 1. Damaged files with a readable directory (their two rows). A log that stops
    early or states a cause is named as well. If the hash differs, the "after

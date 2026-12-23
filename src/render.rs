@@ -18,7 +18,8 @@ use crate::model::{Completion, Finding, LogReport, MAX_EXAMPLES, Severity, Verdi
 const LABEL: usize = 10;
 
 /// Findings about files that the analyst is asked to review.
-const LISTED_CODES: [&str; 6] = [
+const LISTED_CODES: [&str; 7] = [
+    "overlapping-entries",
     "bad-entry",
     "split-file",
     "duplicate-names",

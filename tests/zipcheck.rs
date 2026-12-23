@@ -680,3 +680,103 @@ fn source_reader_stays_in_its_range() {
     assert_eq!((nested.offset, nested.len), (5, 2));
     assert_eq!(slice.slice(u64::MAX, 1).len, 0);
 }
+
+/// A zip with one deflated entry that its directory lists `count` times.
+fn overlapping_zip(count: u16) -> Vec<u8> {
+    let mut zip = deflated_zip(&[("a.txt", &[b'x'; 5000])]);
+    let directory = positions(&zip, DIRECTORY_HEADER)[0];
+    let end = positions(&zip, END_RECORD)[0];
+    let entry = zip[directory..end].to_vec();
+    let mut record = zip.split_off(end);
+    for _ in 1..count {
+        zip.extend_from_slice(&entry);
+    }
+    let size = (entry.len() * usize::from(count)) as u32;
+    record[8..10].copy_from_slice(&count.to_le_bytes());
+    record[10..12].copy_from_slice(&count.to_le_bytes());
+    record[12..16].copy_from_slice(&size.to_le_bytes());
+    zip.extend(record);
+    zip
+}
+
+#[test]
+fn overlapping_entries_are_damage_and_are_not_read() {
+    let mut zip = overlapping_zip(3);
+    // Reading the data would also report this.
+    let data = 30 + "a.txt".len();
+    zip[data] = 0xff;
+    for quick in [false, true] {
+        let report = check_with(&zip, quick);
+        assert_eq!(report.state, ZipState::Damaged);
+        let finding = &report.findings[0];
+        assert_eq!(finding.code, "overlapping-entries");
+        assert_eq!(finding.severity, Severity::Critical);
+        assert_eq!(finding.title, "Entries in the zip overlap");
+        assert_eq!(finding.count, 2);
+        assert_eq!(finding.examples, ["a.txt"]);
+        assert!(!codes(&report).contains(&"bad-entry"));
+        assert_eq!(report.sha256, if quick { None } else { sha256(&zip) });
+    }
+}
+
+#[test]
+fn an_entry_that_reaches_one_byte_into_the_next_overlaps() {
+    // An unknown extra field, as long as is needed to reach the next header.
+    let mut zip = zip_with(
+        &[("a", b"one"), ("b", b"two")],
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    );
+    let next = positions(&zip, LOCAL_HEADER)[1];
+    assert_eq!(next, 30 + 1 + 3);
+    let report = full(&zip);
+    assert_eq!(report.state, ZipState::Intact, "{:?}", report.findings);
+    zip[28] = 1;
+    let report = full(&zip);
+    assert_eq!(report.state, ZipState::Damaged);
+    assert_eq!(only(&report).code, "overlapping-entries");
+    assert_eq!(only(&report).examples, ["b"]);
+}
+
+#[test]
+fn entries_that_do_not_overlap_are_intact() {
+    let options = SimpleFileOptions::default();
+    // Data descriptors, and entries without data.
+    let descriptors = |method| {
+        let options = options.compression_method(method);
+        let mut writer = ZipWriter::new_stream(Vec::new());
+        for number in 0..3 {
+            writer
+                .add_directory(format!("folder{number}/"), options)
+                .unwrap();
+            for (name, data) in [("empty", &b""[..]), ("file", b"some data"), ("last", b"")] {
+                writer
+                    .start_file(format!("folder{number}/{name}"), options.large_file(true))
+                    .unwrap();
+                writer.write_all(data).unwrap();
+            }
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let small = [("a", &b"one"[..]), ("empty", b""), ("b", b"two")];
+    let mut reversed = stored_zip(&small);
+    // The directory may list the entries in any order.
+    let headers = positions(&reversed, DIRECTORY_HEADER);
+    let end = positions(&reversed, END_RECORD)[0];
+    let first = reversed[headers[0]..headers[1]].to_vec();
+    reversed.splice(end..end, first.iter().copied());
+    reversed.drain(headers[0]..headers[1]);
+
+    for zip in [
+        descriptors(CompressionMethod::Stored),
+        descriptors(CompressionMethod::Deflated),
+        // Zip64 fields in the local headers.
+        zip_with(&small, options.large_file(true)),
+        zip64_entry([5, 5, 0]),
+        reversed,
+    ] {
+        let report = full(&zip);
+        assert_eq!(report.state, ZipState::Intact, "{:?}", report.findings);
+        let report = check_with(&zip, true);
+        assert_eq!(codes(&report), ["quick"]);
+    }
+}
