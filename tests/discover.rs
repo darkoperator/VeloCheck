@@ -1451,3 +1451,71 @@ fn zips_inside_a_zip_with_overlapping_entries_are_not_opened() {
         assert!(conclusion.contains("not checked"), "{conclusion}");
     }
 }
+
+#[test]
+fn named_folder_with_nothing_to_check_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = |name: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let (empty, notes, good) = (folder("empty/deeper"), folder("notes"), folder("good"));
+    let empty = empty.parent().unwrap();
+    write_file(&notes, "notes.txt", b"hello");
+    write_file(&notes, "._C.zip", b"stub");
+    write_file(&good, "C.zip", &stored_zip(CAPTURE));
+
+    let report = check(&[empty, &good, &notes]);
+    assert_eq!(verdicts(&report.captures), [("C.zip", Pass)]);
+    let expected = [empty, &notes].map(|folder| {
+        format!(
+            "{}: no capture zip or log was found in this folder",
+            folder.display()
+        )
+    });
+    assert_eq!(report.errors, expected);
+
+    // Searched before, or holding something that is listed as skipped.
+    let skipped = folder("skipped");
+    write_file(&skipped, "C.zip.part", b"PK");
+    let extracted = folder("extracted");
+    write_file(&extracted, "collection_context.json", b"{}");
+    for inputs in [
+        &[&*good, &good][..],
+        &[dir.path(), &good, &notes],
+        &[&skipped],
+        &[&extracted],
+    ] {
+        let report = check(inputs);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+}
+
+#[test]
+fn unfinished_downloads_and_empty_lone_logs_are_skipped_visibly() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = stored_zip(CAPTURE);
+    write_file(dir.path(), "C.zip", &good);
+    let unfinished = ["A.zip.PART", "B.zip.crdownload", "D.zip.partial"];
+    for name in unfinished {
+        write_file(dir.path(), name, truncate(&good, 50));
+    }
+    write_file(dir.path(), "E.log", b"");
+    write_file(dir.path(), "notes.part", b"hello");
+    fs::create_dir(dir.path().join("F.zip.part")).unwrap();
+
+    let report = check(&[dir.path()]);
+    assert_eq!(verdicts(&report.captures), [("C.zip", Pass)]);
+    let place = |name: &str| dir.path().join(name).display().to_string();
+    let mut expected = unfinished
+        .map(|name| format!("{}: an unfinished download; download it again", place(name)))
+        .to_vec();
+    expected.push(format!("{}: this log is empty", place("E.log")));
+    assert_eq!(report.skipped, expected);
+
+    // The report of the zip already says it.
+    fs::rename(place("E.log"), place("C.log")).unwrap();
+    let report = check(&[dir.path()]);
+    assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+}

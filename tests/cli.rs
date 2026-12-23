@@ -668,3 +668,16 @@ fn hostile_names() {
         assert!(out.contains(place), "{place}: {out}");
     }
 }
+
+#[test]
+fn empty_folder_beside_a_good_capture_exits_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let good = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    let (code, out) = check(&[], &[&empty, &good]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("PASS  "), "{out}");
+    assert!(out.contains("ERROR     "), "{out}");
+    assert!(out.contains("no capture zip or log"), "{out}");
+}

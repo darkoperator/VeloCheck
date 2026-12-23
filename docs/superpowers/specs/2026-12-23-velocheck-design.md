@@ -45,7 +45,12 @@ unknowingly or re-collects when a fresh copy would do.
       --no-color   also honors NO_COLOR and non-terminal output
 
 Exit codes: 0 all passed, 1 warnings or partly verified, 2 any failed,
-3 VeloCheck itself could not run or read an input.
+3 VeloCheck itself could not run or read an input, or a folder that the user
+named holds nothing to check.
+
+Folder searches list what they leave out as skipped, with the reason: symbolic
+links, unfinished downloads (`*.zip.part`, `*.zip.crdownload`, `*.zip.partial`),
+empty logs without a zip, and extracted evidence.
 
 ## Zip checks
 

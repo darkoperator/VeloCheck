@@ -46,10 +46,11 @@ You can give zips, logs and folders. Folders are searched with their subfolders.
 | 0 | All passed |
 | 1 | Warnings, or only partly verified |
 | 2 | At least one failed |
-| 3 | VeloCheck could not run, could not read an input, or found nothing to check |
+| 3 | VeloCheck could not run, could not read an input, or found nothing to check in a folder you named |
 
-`SKIPPED` items, such as symbolic links and the evidence in extracted captures, do not change the exit code. Scripts
-should read them from `skipped` in the `--json` output.
+`SKIPPED` items, such as symbolic links, unfinished downloads (`*.zip.part`, `*.zip.crdownload`, `*.zip.partial`),
+empty logs without a zip, and the evidence in extracted captures, do not change the exit code. Scripts should read them
+from `skipped` in the `--json` output.
 
 ## Results
 

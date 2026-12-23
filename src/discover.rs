@@ -25,6 +25,9 @@ const GET_ORIGINAL: &str = "Ask for the original capture zip and its `.log`. Cop
 const EVIDENCE_FOLDERS: [&str; 2] = ["results", "uploads"];
 const EVIDENCE: &str = "evidence of an extracted capture; the files in it were not checked";
 const EXTRACTED: &str = "an extracted capture that was not checked";
+const UNFINISHED: &str = "an unfinished download; download it again";
+const EMPTY_LOG: &str = "this log is empty";
+const NOTHING_FOUND: &str = "no capture zip or log was found in this folder";
 const SYMLINK: &str = "a symbolic link; name it to check its target";
 
 pub struct Options {
@@ -112,7 +115,8 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
                 };
                 run.error(&name, reason);
             }
-            LogFile::Empty if file.is_named() => run.error(&name, "this log is empty"),
+            LogFile::Empty if file.is_named() => run.error(&name, EMPTY_LOG),
+            LogFile::Empty if !disk_logs.tried.contains(&file.real) => run.skip(&name, EMPTY_LOG),
             LogFile::Other | LogFile::Empty | LogFile::Unreadable => {}
         }
     }
@@ -207,8 +211,11 @@ impl<'r, 'p> Search<'r, 'p> {
         for input in inputs {
             let added = match fs::metadata(input) {
                 Ok(metadata) if metadata.is_dir() => {
-                    self.search(input);
-                    Ok(())
+                    if self.search(input) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other(NOTHING_FOUND))
+                    }
                 }
                 Ok(metadata) if metadata.is_file() => {
                     kind_of(input).and_then(|kind| self.add(input, kind, true))
@@ -270,7 +277,10 @@ impl<'r, 'p> Search<'r, 'p> {
         }
     }
 
-    fn search(&mut self, folder: &Path) {
+    /// Returns whether there is anything to report about the folder: a zip or a
+    /// log, something skipped or unreadable, or a folder searched before.
+    fn search(&mut self, folder: &Path) -> bool {
+        let mut any = false;
         let mut walk = WalkDir::new(folder).sort_by_file_name().into_iter();
         while let Some(entry) = walk.next() {
             let entry = match entry {
@@ -281,6 +291,7 @@ impl<'r, 'p> Search<'r, 'p> {
                         Some(reason) => self.run.error(&path, reason),
                         None => self.run.error(&path, &error),
                     }
+                    any = true;
                     continue;
                 }
             };
@@ -293,10 +304,14 @@ impl<'r, 'p> Search<'r, 'p> {
                 let is_evidence = !is_root && is_evidence_folder(path);
                 // If this fails, so does listing the folder, which is reported.
                 let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                if is_stub || is_evidence || !self.folders.insert(real) {
+                if is_stub || is_evidence {
                     walk.skip_current_dir();
+                } else if !self.folders.insert(real) {
+                    walk.skip_current_dir();
+                    any = true;
                 } else if path.join(CAPTURE_MARKER).exists() {
                     self.extracted.push(path.to_path_buf());
+                    any = true;
                 }
                 continue;
             }
@@ -313,14 +328,21 @@ impl<'r, 'p> Search<'r, 'p> {
             if entry.path_is_symlink() {
                 if kind.is_some() || path.is_dir() {
                     self.run.skip(&path.display().to_string(), SYMLINK);
+                    any = true;
                 }
-            } else if let Some(kind) = kind
-                && entry.file_type().is_file()
-                && let Err(error) = self.add(path, kind, false)
-            {
-                self.run.error(&path.display().to_string(), error);
+            } else if !entry.file_type().is_file() {
+                continue;
+            } else if is_unfinished_download(&name) {
+                self.run.skip(&path.display().to_string(), UNFINISHED);
+                any = true;
+            } else if let Some(kind) = kind {
+                any = true;
+                if let Err(error) = self.add(path, kind, false) {
+                    self.run.error(&path.display().to_string(), error);
+                }
             }
         }
+        any
     }
 }
 
@@ -482,6 +504,8 @@ struct DiskLogs {
     named: HashSet<PathBuf>,
     /// Logs that belong to a zip, as paths without symlinks.
     paired: HashSet<PathBuf>,
+    /// Logs that match a zip by name, even if they are no use as a log.
+    tried: HashSet<PathBuf>,
 }
 
 impl DiskLogs {
@@ -556,6 +580,7 @@ impl DiskLogs {
             run.skip(&log.path.display().to_string(), SYMLINK);
             return LogProblem::NotFollowed(name).into();
         }
+        self.tried.insert(log.real.clone());
         let file = self.read(&log.path, &log.real, run);
         // The user must hear about a named file that is no use as a log.
         if !matches!(file, LogFile::Other | LogFile::Empty) {
@@ -659,6 +684,14 @@ fn without_browser_suffix(stem: &str) -> &str {
 fn has_extension(name: &str, extension: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
+}
+
+/// Whether a browser gave this name to a zip that it had not finished.
+fn is_unfinished_download(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(zip, extension)| {
+        let suffixes = ["part", "crdownload", "partial"];
+        has_extension(zip, "zip") && suffixes.iter().any(|s| extension.eq_ignore_ascii_case(s))
+    })
 }
 
 /// macOS keeps file attributes in `._` files, which copy their file's extension.
