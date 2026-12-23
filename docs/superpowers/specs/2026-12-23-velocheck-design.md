@@ -1,0 +1,136 @@
+# VeloCheck design
+
+Status: approved 2026-12-23
+
+## Why
+
+Analysts receive Velociraptor offline collections as a zip plus a `.log`. Some
+arrive broken. VeloCheck tells an analyst quickly whether a capture is usable,
+what went wrong, and what to do next, so nobody analyzes a partial capture
+unknowingly or re-collects when a fresh copy would do.
+
+## Goals
+
+- Prove whether a zip is intact.
+- Surface log problems that matter, color-coded, with harmless noise collapsed.
+- Give a specific recommendation for each problem.
+
+## Non-goals
+
+- Repairing or extracting damaged zips.
+- Analyzing the collected evidence.
+- Decrypting protected collections.
+
+## Must never happen
+
+- Modifying evidence or writing beside it.
+- Reporting a clean pass for something not fully checked.
+- Presenting a guess ("disk full") as a fact.
+- Client names, hostnames or log excerpts in the repo. Test data is synthetic.
+
+## Approaches
+
+1. **Self-contained program, built-in rules (chosen by Carlos).** One file to
+   hand out, same answers for everyone. New rules need a rebuild.
+2. Rules in an editable file. Flexible, but copies drift and bad rules mislead.
+3. Wrapper around 7z or Velociraptor. Less code, but needs those tools on every
+   machine and gives a weaker diagnosis.
+
+## Use
+
+    velocheck <file-or-folder>...   zips, logs, or folders (searched recursively)
+      --quick      structure only; result is "not fully verified"
+      --verbose    show every matching log line, including harmless ones
+      --json       machine-readable output
+      --no-color   also honors NO_COLOR and non-terminal output
+
+Exit codes: 0 all passed, 1 warnings or partly verified, 2 any failed,
+3 VeloCheck itself could not run or read an input.
+
+## Zip checks
+
+1. Structure: is the end-of-archive directory present and readable? Zip64 must
+   work. Captures over 20 GB are normal.
+2. SHA-256 of the file against `Container hash` in the external log.
+3. Read every entry and verify its CRC and size.
+4. Expected members: `log.json`, `collection_context.json`, `uploads.json`.
+   Older versions lack `client_info.json`, so its absence is not a fault.
+5. Encrypted content: check what is possible, report "partly verified".
+
+Everything is streamed. One real `log.json` was 11 GB, so no log or entry is
+loaded whole. The hash and entry checks may run in parallel.
+
+Zips inside zips are checked in place when stored uncompressed, as in every
+bundle seen so far. A compressed inner zip is reported as "not checked: extract
+it and run again", never silently skipped. Zips that are not Velociraptor
+captures get integrity checks only.
+
+## Logs
+
+Three formats:
+
+- text: `[LEVEL] time message`
+- JSON lines with `level`, `msg`, `time` (older collectors)
+- `log.json` inside the zip
+
+A log is paired with a zip by file name, ignoring browser suffixes like ` (1)`.
+If there is no external log, use the one inside the zip. A log on its own is
+still analyzed, and the missing zip is noted.
+
+Log levels are not trusted, since real failures appear as INFO. Rules match
+message text:
+
+| Severity | Color | Examples |
+|---|---|---|
+| Critical | red | out of space, log stops before completion, panic, memory limit reached |
+| Warning | yellow | files that could not be opened, timeouts, corrupt source data |
+| Info | cyan | output folder, temp folder, host, duration, file counts |
+| Harmless | dim, counted only | access denied on protected processes, switch to temp-file backing |
+
+Repeated messages are grouped with a count and one example. Severity is always
+printed as a word too, so color is never the only signal. Control characters in
+log text are stripped before printing, because logs are untrusted input.
+
+An unknown message that looks like an error appears as "unrecognized", so gaps
+in the rules stay visible.
+
+A text log counts as complete when it has a `Container hash` line. Formats that
+never write one use their own completion message.
+
+## Diagnosis
+
+| Zip | Log | Conclusion | Recommendation |
+|---|---|---|---|
+| Intact | Complete, hash matches | Pass | None |
+| Intact | Hash differs | Warning: log may be from another run, or the zip changed | Confirm the pair; get the original |
+| Damaged | Complete, hash differs | Probably damaged after collection | Re-copy from the endpoint and compare hashes before re-collecting |
+| Damaged | Stops early | Collection interrupted: likely full disk, removed drive or killed process | Re-collect to a drive with more space |
+| Damaged | States out of space | Disk full (confirmed) | Re-collect with new output and temp folders |
+| Damaged | Missing | Cause unknown | Ask for the `.log`; check the endpoint's free space |
+| Intact | Has file errors | Pass with gaps | List what is missing |
+
+The disk-space recommendation prints:
+
+    Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\
+
+and explains that the zip goes to the output folder, so changing only the temp
+folder may not help. Drive letters are labeled as examples. If the log shows the
+output and temp locations used, those are quoted.
+
+Basis: Velociraptor's `bin/main.go` (everything after `--` is appended to the
+built-in arguments), `artifacts collect --help`, and a 2025 collector config.
+**Not yet run on Windows; test once before the first release.**
+
+## Testing
+
+- Synthetic zips generated by tests: intact, truncated, bad CRC, encrypted,
+  Zip64, nested, hash mismatch.
+- Synthetic logs in all three formats, complete and cut off.
+- One test per diagnosis row.
+- A manual, read-only run against the real captures, comparing with the results
+  already established by hand. Nothing from them enters the repo.
+
+## Builder's calls
+
+Crate choices, module layout, progress display, and exact wording. macOS is the
+development platform; Windows and Linux builds should also work.
