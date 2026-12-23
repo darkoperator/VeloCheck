@@ -38,7 +38,7 @@ static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
 const RULES: &[(&str, Severity, &str, &str)] = &[
     (r"(?:^|: )(?:(?:there is )?not enough space on the disk|no space left on device)|(?:^|: )disk full\.?$",
         Severity::Critical, "out-of-space", "Ran out of disk space"),
-    (r"panic:|fatal error:",
+    (r"(?:^|: )(?:panic|fatal error):",
         Severity::Critical, "crash", "Velociraptor crashed"),
     (r"(?:^|: )(?:MemoryError\b|(?:exceeded )?memory limit)",
         Severity::Critical, "memory-limit", "Memory limit reached"),
@@ -58,7 +58,9 @@ const RULES: &[(&str, Severity, &str, &str)] = &[
         Severity::Warning, "corrupt-source", "Corrupt or unreadable source data"),
     (r"wmi:.*Invalid namespace",
         Severity::Info, "wmi-namespace", "WMI namespace not present on this host"),
-    (r"(?-u:\b)(?:error|failed|failure|denied|unable|cannot|invalid|cancelled)(?-u:\b)",
+    (r"not enough space on the disk|no space left on device|disk full|MemoryError|memory limit",
+        Severity::Warning, "possible-resource-limit", "Possible disk space or memory problem"),
+    (r"(?-u:\b)(?:error|failed|failure|denied|unable|cannot|invalid|cancelled)(?-u:\b)|panic:",
         Severity::Warning, UNRECOGNIZED, UNRECOGNIZED_TITLE),
 ];
 

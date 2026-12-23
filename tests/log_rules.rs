@@ -338,6 +338,11 @@ fn a_path_cannot_make_a_message_critical() {
         Warning,
         "file-not-collected",
     );
+    assert_class(
+        r"upload: Unable to open C:\logs\panic: open x: Access is denied.",
+        Warning,
+        "file-not-collected",
+    );
 }
 
 #[test]
@@ -349,5 +354,42 @@ fn out_of_space_after_a_path_is_still_found() {
         "write /tmp/x: no space left on device (retrying)",
     ] {
         assert_class(message, Critical, "out-of-space");
+    }
+}
+
+#[test]
+fn resource_phrases_outside_the_critical_shapes_are_warnings() {
+    for message in [
+        "the disk full",
+        "zip: disk full while writing",
+        "write x - no space left on device",
+        "Query exceeded memory limit",
+        "Got MemoryError while parsing",
+        "zip says not enough space on the disk here",
+    ] {
+        assert_class(message, Warning, "possible-resource-limit");
+        assert!(!text(&[message]).out_of_space, "{message}");
+    }
+    assert_eq!(classify(r"Collecting file C:\the disk full\a"), None);
+}
+
+#[test]
+fn crash_words_elsewhere_are_still_reported() {
+    for message in ["plugin x hit panic: boom", "goroutine panic: boom"] {
+        assert_class(message, Warning, "unrecognized");
+    }
+    assert_class("plugin x: panic: boom", Critical, "crash");
+}
+
+#[test]
+fn unprefixed_crash_line_in_a_text_log_is_classified() {
+    for line in [
+        "panic: runtime error: invalid memory address or nil pointer dereference",
+        "fatal error: concurrent map writes",
+    ] {
+        let log = format!("[INFO] 2026-01-01T00:00:00Z Loaded embedded config\n{line}\n");
+        let report = analyze(Cursor::new(log), false).unwrap().unwrap();
+        assert_eq!(codes(&report.findings), ["crash"], "{line}");
+        assert_eq!(report.findings[0].severity, Critical);
     }
 }
