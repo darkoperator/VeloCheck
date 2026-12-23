@@ -6,13 +6,14 @@ use std::path::Path;
 use std::process::{Command as Process, Stdio};
 
 use assert_cmd::Command;
+use sha2::{Digest, Sha256};
 use velocheck::discover::{CaptureReport, RunReport};
 use velocheck::model::{
     Completion, Diagnosis, Finding, LogFormat, LogReport, Severity, Verdict, ZipReport, ZipState,
 };
 use velocheck::render;
 
-use common::{CAPTURE, stored_zip, truncate, write_file};
+use common::{CAPTURE, split_zip, stored_zip, truncate, write_file};
 
 const ESC: char = '\x1b';
 
@@ -248,10 +249,14 @@ fn children_are_indented() {
 
 #[test]
 fn closed_pipe_ends_quietly() {
-    // Far more output than a pipe holds, so writing has to fail.
-    let paths = (0..3000).map(|number| format!("no-such-file-{number}.zip"));
+    // Far more output than a pipe holds, so writing has to fail. Too many
+    // arguments would do the same, but Windows limits a command line's length.
+    let dir = tempfile::tempdir().unwrap();
+    for number in 0..1000 {
+        write_file(dir.path(), &format!("{number}.zip"), b"not a zip");
+    }
     let mut child = Process::new(assert_cmd::cargo::cargo_bin("velocheck"))
-        .args(paths)
+        .arg(dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -266,7 +271,54 @@ fn closed_pipe_ends_quietly() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(stderr, "");
-    assert_eq!(child.wait().unwrap().code(), Some(3));
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+}
+
+#[test]
+fn usage_errors_are_cleaned() {
+    for args in [
+        &["--x\x1b]0;owned\x07"][..],
+        &["a.zip", "--quick=\x1b[2J\u{9b}31m"],
+    ] {
+        let output = velocheck()
+            .env("CLICOLOR_FORCE", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("error: "), "{stderr:?}");
+        assert!(stderr.lines().count() > 1, "{stderr:?}");
+        assert!(
+            !stderr.chars().any(|c| c.is_control() && c != '\n'),
+            "{stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn split_file_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = split_zip();
+    let path = write_file(dir.path(), "C.zip", &zip);
+    let hash: String = Sha256::digest(&zip)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let container = format!("Container hash {hash}");
+    write_file(dir.path(), "C.log", &log(&[&container]));
+
+    let (code, out) = check(&[], &[&path]);
+    assert_eq!(code, 2, "{out}");
+    for text in [
+        "CRITICAL  Damaged files in the zip\n            uploads/auto/C%3A/big.db\n",
+        "CRITICAL  Damaged files that were written more than once\n            uploads/auto/C%3A/big.db\n",
+        "RESULT    1 file inside the zip is damaged; the rest were verified.",
+        r"`Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\`",
+    ] {
+        assert!(out.contains(text), "{text}: {out}");
+    }
+    assert!(!out.contains("full disk"), "{out}");
 }
 
 /// A report with the given text in every place that can hold untrusted text.
@@ -318,8 +370,175 @@ fn report_of(text: &str) -> RunReport {
 
 fn rendered(report: &RunReport) -> String {
     let mut out = Vec::new();
-    render::text(report, false, &mut out).unwrap();
+    render::text(report, false, 100, &mut out).unwrap();
     String::from_utf8(out).unwrap()
+}
+
+/// The lines printed for a log finding, without styles or indentation. The
+/// first is its title.
+fn finding_lines(
+    code: &'static str,
+    count: u64,
+    examples: &[String],
+    verbose: bool,
+) -> Vec<String> {
+    let mut report = report_of("x");
+    let capture = &mut report.captures[0];
+    capture.zip = None;
+    let log = capture.log.as_mut().unwrap();
+    log.findings = vec![Finding {
+        severity: Severity::Warning,
+        code,
+        title: "Title".to_string(),
+        count,
+        examples: examples.to_vec(),
+    }];
+    let mut out = Vec::new();
+    render::text(&report, verbose, 100, &mut out).unwrap();
+    let out = anstream::adapter::strip_bytes(&out).into_vec();
+    let out = String::from_utf8(out).unwrap();
+    out.lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("WARNING"))
+        .take_while(|line| !line.starts_with("INFO"))
+        .map(str::to_string)
+        .collect()
+}
+
+const LISTED_CODES: [&str; 6] = [
+    "bad-entry",
+    "split-file",
+    "duplicate-names",
+    "file-not-collected",
+    "file-not-parsed",
+    "file-not-scanned",
+];
+
+#[test]
+fn files_to_review_are_listed() {
+    let files: Vec<_> = (0..12).map(|n| format!("file {n}")).collect();
+    for code in LISTED_CODES {
+        let lines = finding_lines(code, 12, &files, false);
+        assert_eq!(lines[0], "WARNING   Title (x12)");
+        assert_eq!(lines[1..11], files[..10], "{code}");
+        assert_eq!(lines[11..], ["... and 2 more (--verbose shows up to 100)"]);
+
+        let lines = finding_lines(code, 12, &files, true);
+        assert_eq!(lines[1..], files, "{code}");
+    }
+}
+
+#[test]
+fn files_beyond_the_stored_examples_are_counted() {
+    let files: Vec<_> = (0..100).map(|n| format!("file {n}")).collect();
+    let lines = finding_lines("bad-entry", 150, &files, false);
+    assert_eq!(
+        lines.last().unwrap(),
+        "... and 140 more (--verbose shows up to 100)"
+    );
+    let lines = finding_lines("bad-entry", 150, &files, true);
+    assert_eq!(lines[1..101], files);
+    assert_eq!(lines[101..], ["... and 50 more"]);
+}
+
+#[test]
+fn other_findings_show_one_example() {
+    let messages = ["first".to_string(), "second".to_string()];
+    let lines = finding_lines("timeout", 7, &messages, false);
+    assert_eq!(
+        lines,
+        [
+            "WARNING   Title (x7)   e.g. first",
+            "... and 6 more (--verbose shows up to 100)"
+        ]
+    );
+    let lines = finding_lines("timeout", 7, &messages, true);
+    assert_eq!(lines, ["WARNING   Title (x7)", "first", "second"]);
+    // Repeats of the same message leave nothing out.
+    let lines = finding_lines("timeout", 7, &messages[..1], false);
+    assert_eq!(lines, ["WARNING   Title (x7)   e.g. first"]);
+}
+
+#[test]
+fn only_the_path_is_shown_when_it_is_certain() {
+    for (code, message, shown) in [
+        (
+            "file-not-collected",
+            r"upload: Unable to open C:\a b\c.dat: open C:\a b\c.dat: Access is denied.",
+            r"C:\a b\c.dat",
+        ),
+        (
+            "file-not-parsed",
+            r"parse_ese: Unable to open file \\?\GLOBALROOT\a.dat: Access is denied.",
+            r"\\?\GLOBALROOT\a.dat",
+        ),
+        (
+            "file-not-parsed",
+            r"Unable to open file C:\a.txt:stream: Access is denied.",
+            r"C:\a.txt:stream",
+        ),
+        (
+            "file-not-scanned",
+            r"yara: Failed to open C:\a\b.dll with accessor auto: Access is denied.",
+            r"C:\a\b.dll",
+        ),
+    ] {
+        let lines = finding_lines(code, 1, &[message.to_string()], false);
+        assert_eq!(lines, ["WARNING   Title", shown], "{message}");
+    }
+    for (code, message) in [
+        // No reason after the path, so its end is not known.
+        (
+            "file-not-scanned",
+            r"yara: Failed to open C:\a.dll for reading",
+        ),
+        // Outside Windows a path can hold the separator.
+        ("file-not-parsed", "Unable to open file /tmp/a: b: denied"),
+        ("file-not-collected", "upload: Unable to open x: denied"),
+        // Not a message, so nothing is cut from it.
+        ("bad-entry", r"Unable to open C:\a: b"),
+    ] {
+        let lines = finding_lines(code, 1, &[message.to_string()], false);
+        assert_eq!(lines, ["WARNING   Title", message]);
+    }
+}
+
+#[test]
+fn a_file_with_two_messages_is_listed_once() {
+    let messages = [
+        r"Unable to open file C:\a.dat: Access is denied.".to_string(),
+        r"parse_ese: Unable to open file C:\a.dat: Access is denied.".to_string(),
+    ];
+    let lines = finding_lines("file-not-parsed", 2, &messages, false);
+    assert_eq!(lines, ["WARNING   Title (x2)", r"C:\a.dat"]);
+}
+
+#[test]
+fn facts_come_before_harmless_messages() {
+    let mut report = report_of("x");
+    report.captures[0].log.as_mut().unwrap().findings[0].severity = Severity::Harmless;
+    for (verbose, harmless) in [(false, "harmless: 1 message hidden"), (true, "HARMLESS")] {
+        let mut out = Vec::new();
+        render::text(&report, verbose, 100, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let facts = out.find("Collection started").unwrap();
+        assert!(facts < out.find(harmless).unwrap(), "{out}");
+    }
+}
+
+#[test]
+fn text_is_wrapped_to_the_given_width() {
+    let mut report = report_of("x");
+    report.captures[0].diagnosis.conclusion = "word ".repeat(50);
+    let longest_result = |width| {
+        let mut out = Vec::new();
+        render::text(&report, false, width, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines = out.lines().filter(|line| line.contains("word word"));
+        lines.map(str::len).max().unwrap()
+    };
+    assert!((30..=40).contains(&longest_result(40)));
+    assert!((110..=120).contains(&longest_result(120)));
 }
 
 #[test]
@@ -352,7 +571,7 @@ fn pass_is_green_and_harmless_is_dim() {
     capture.diagnosis.verdict = Verdict::Pass;
     capture.log.as_mut().unwrap().findings[0].severity = Severity::Harmless;
     let mut out = Vec::new();
-    render::text(&report, true, &mut out).unwrap();
+    render::text(&report, true, 100, &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("\x1b[32mPASS"), "{out:?}");
     assert!(out.contains("\x1b[2mHARMLESS"), "{out:?}");

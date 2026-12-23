@@ -9,9 +9,12 @@ use anstream::{AutoStream, ColorChoice};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use velocheck::discover::{self, Options, RunReport};
+use velocheck::log::parse::clean;
 use velocheck::model::Verdict;
 use velocheck::render;
 
+/// The columns to use when the output is not a terminal.
+const DEFAULT_WIDTH: usize = 100;
 /// The exit code when something could not be run or read.
 const COULD_NOT_CHECK: u8 = 3;
 
@@ -29,7 +32,7 @@ struct Args {
     /// Check only the structure of each zip; the result is not fully verified
     #[arg(long)]
     quick: bool,
-    /// Also show harmless messages, with their counts and an example
+    /// Also show harmless messages, and up to 100 examples of each finding
     #[arg(long)]
     verbose: bool,
     /// Print machine-readable JSON
@@ -43,15 +46,17 @@ struct Args {
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
-        Err(error) => {
-            // Nothing can be done if this cannot be printed.
-            let _ = error.print();
-            let code = if error.use_stderr() {
-                COULD_NOT_CHECK
-            } else {
-                0
-            };
-            return ExitCode::from(code);
+        // Nothing can be done if these cannot be printed.
+        Err(error) if error.use_stderr() => {
+            // The message repeats the arguments, which may be hostile file names.
+            for line in error.to_string().lines() {
+                let _ = writeln!(io::stderr(), "{}", clean(line));
+            }
+            return ExitCode::from(COULD_NOT_CHECK);
+        }
+        Err(help_or_version) => {
+            let _ = help_or_version.print();
+            return ExitCode::SUCCESS;
         }
     };
 
@@ -99,7 +104,10 @@ fn write_report(report: &RunReport, args: &Args) -> io::Result<()> {
         ColorChoice::Auto
     };
     let mut out = AutoStream::new(io::stdout(), choice);
-    render::text(report, args.verbose, &mut out)?;
+    let width = console::Term::stdout()
+        .size_checked()
+        .map_or(DEFAULT_WIDTH, |(_, columns)| columns.into());
+    render::text(report, args.verbose, width, &mut out)?;
     out.flush()
 }
 

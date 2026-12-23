@@ -12,11 +12,22 @@ use anstyle::{AnsiColor, Style};
 use crate::diagnose::RE_COLLECT_COMMAND;
 use crate::discover::{CaptureReport, Counts, RunReport};
 use crate::log::parse::clean;
-use crate::model::{Completion, Finding, LogReport, Severity, Verdict, ZipState};
+use crate::model::{Completion, Finding, LogReport, MAX_EXAMPLES, Severity, Verdict, ZipState};
 
-const DEFAULT_WIDTH: usize = 100;
 /// The width of the column of words such as `CRITICAL` and `RESULT`.
 const LABEL: usize = 10;
+
+/// Findings about files that the analyst is asked to review.
+const LISTED_CODES: [&str; 6] = [
+    "bad-entry",
+    "split-file",
+    "duplicate-names",
+    "file-not-collected",
+    "file-not-parsed",
+    "file-not-scanned",
+];
+/// Most examples shown for one of those, unless `verbose`.
+const LISTED_EXAMPLES: usize = 10;
 
 const PLAIN: Style = Style::new();
 const BOLD: Style = Style::new().bold();
@@ -26,12 +37,14 @@ const YELLOW: Style = AnsiColor::Yellow.on_default();
 const GREEN: Style = AnsiColor::Green.on_default();
 const CYAN: Style = AnsiColor::Cyan.on_default();
 
-/// Writes the report, wrapped to the width of the terminal. `verbose` also
-/// lists harmless messages.
-pub fn text(report: &RunReport, verbose: bool, out: &mut dyn Write) -> io::Result<()> {
-    let width = console::Term::stdout()
-        .size_checked()
-        .map_or(DEFAULT_WIDTH, |(_, columns)| columns.into());
+/// Writes the report, wrapped to `width` columns. `verbose` also lists harmless
+/// messages, and every stored example.
+pub fn text(
+    report: &RunReport,
+    verbose: bool,
+    width: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let mut printer = Printer {
         out,
         width,
@@ -116,25 +129,22 @@ impl Printer<'_> {
         let log = capture.log.iter().flat_map(|log| &log.findings);
         let mut findings: Vec<&Finding> = zip.chain(log).collect();
         findings.sort_by_key(|finding| Reverse(finding.severity));
+        let (harmless, others): (Vec<&Finding>, Vec<&Finding>) = findings
+            .into_iter()
+            .partition(|finding| finding.severity == Severity::Harmless);
 
-        let mut hidden = 0;
-        for finding in findings {
-            let (label, style, body) = match finding.severity {
-                Severity::Critical => ("CRITICAL", RED, PLAIN),
-                Severity::Warning => ("WARNING", YELLOW, PLAIN),
-                Severity::Info => ("INFO", CYAN, PLAIN),
-                Severity::Harmless if self.verbose => ("HARMLESS", DIM, DIM),
-                Severity::Harmless => {
-                    hidden += finding.count;
-                    continue;
-                }
-            };
-            self.finding(indent, label, style, body, finding)?;
+        for finding in others {
+            self.finding(indent, finding)?;
         }
         for fact in capture.log.iter().flat_map(facts) {
             self.line(indent, "INFO", CYAN, PLAIN, &fact)?;
         }
-        if hidden > 0 {
+        if self.verbose {
+            for finding in harmless {
+                self.finding(indent, finding)?;
+            }
+        } else if !harmless.is_empty() {
+            let hidden = harmless.iter().map(|finding| finding.count).sum();
             let messages = plural(hidden, "message");
             writeln!(
                 self.out,
@@ -145,29 +155,71 @@ impl Printer<'_> {
         Ok(())
     }
 
-    /// The title, then the example on the same line if both fit.
-    fn finding(
-        &mut self,
-        indent: usize,
-        label: &str,
-        style: Style,
-        body: Style,
-        finding: &Finding,
-    ) -> io::Result<()> {
+    /// The title, then its examples. A single example of a message goes on the
+    /// title's line if both fit.
+    fn finding(&mut self, indent: usize, finding: &Finding) -> io::Result<()> {
+        let (label, style, body) = match finding.severity {
+            Severity::Critical => ("CRITICAL", RED, PLAIN),
+            Severity::Warning => ("WARNING", YELLOW, PLAIN),
+            Severity::Info => ("INFO", CYAN, PLAIN),
+            Severity::Harmless => ("HARMLESS", DIM, DIM),
+        };
         let mut title = clean(&finding.title);
         if finding.count > 1 {
             title += &format!(" (x{})", finding.count);
         }
-        let Some(example) = finding.examples.first() else {
-            return self.line(indent, label, style, body, &title);
+
+        let listed = LISTED_CODES.contains(&finding.code);
+        let limit = match (self.verbose, listed) {
+            (true, _) => MAX_EXAMPLES,
+            (false, true) => LISTED_EXAMPLES,
+            (false, false) => 1,
         };
-        let example = format!("e.g. {}", clean(example));
-        let both = format!("{title}   {example}");
-        if both.chars().count() <= self.room(indent) {
-            return self.line(indent, label, style, body, &both);
+        let examples = distinct_examples(finding);
+        let shown = &examples[..examples.len().min(limit)];
+        match shown {
+            [example] if !listed => {
+                let example = format!("e.g. {example}");
+                let both = format!("{title}   {example}");
+                if both.chars().count() <= self.room(indent) {
+                    self.line(indent, label, style, body, &both)?;
+                } else {
+                    self.line(indent, label, style, body, &title)?;
+                    self.line(indent, "", PLAIN, body, &example)?;
+                }
+            }
+            _ => {
+                self.line(indent, label, style, body, &title)?;
+                for example in shown {
+                    self.item(indent, body, example)?;
+                }
+            }
         }
-        self.line(indent, label, style, body, &title)?;
-        self.line(indent, "", PLAIN, body, &example)
+
+        let more_stored = examples.len() > shown.len();
+        let more_found =
+            finding.examples.len() == MAX_EXAMPLES && finding.count > MAX_EXAMPLES as u64;
+        if more_stored || more_found {
+            let left = finding.count.saturating_sub(shown.len() as u64);
+            let mut more = format!("... and {left} more");
+            if more_stored {
+                more += &format!(" (--verbose shows up to {MAX_EXAMPLES})");
+            }
+            self.line(indent, "", PLAIN, body, &more)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one item of a list under a title. Its wrapped lines are indented
+    /// further, so that they do not look like more items.
+    fn item(&mut self, indent: usize, body: Style, text: &str) -> io::Result<()> {
+        const CONTINUED: usize = 2;
+        let mut hanging = indent + LABEL;
+        for line in wrap(text, self.room(indent + CONTINUED)) {
+            writeln!(self.out, "{:hanging$}{body}{line}{body:#}", "")?;
+            hanging = indent + LABEL + CONTINUED;
+        }
+        Ok(())
     }
 
     /// The columns left for text after the label.
@@ -224,6 +276,41 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         .iter()
         .map(|line| line.trim_end().replace('\0', " "))
         .collect()
+}
+
+/// The examples as they are shown: for a file the log names, its path alone if
+/// that is certain. Two messages about one file then give one example.
+fn distinct_examples(finding: &Finding) -> Vec<String> {
+    let mut examples = Vec::new();
+    for example in &finding.examples {
+        let example = clean(path_in_message(finding.code, example).unwrap_or(example));
+        if !examples.contains(&example) {
+            examples.push(example);
+        }
+    }
+    examples
+}
+
+/// The Windows path in a message such as `Unable to open file C:\a.txt: reason`.
+///
+/// Gives `None` unless the path's end is certain. No Windows path contains `: `,
+/// but others can, so for those the whole message is better.
+fn path_in_message<'a>(code: &str, message: &'a str) -> Option<&'a str> {
+    let before = match code {
+        "file-not-collected" => "Unable to open ",
+        "file-not-parsed" => "Unable to open file ",
+        "file-not-scanned" => "Failed to open ",
+        _ => return None,
+    };
+    let (_, rest) = message.split_once(before)?;
+    let (path, _reason) = rest.split_once(": ")?;
+    let is_windows = path.starts_with(r"\\") || path.get(1..3) == Some(r":\");
+    // YARA's messages also name how the file was read.
+    let path = match path.rsplit_once(" with accessor ") {
+        Some((path, accessor)) if !accessor.contains(['\\', ' ']) => path,
+        _ => path,
+    };
+    is_windows.then_some(path)
 }
 
 /// What follows the name of a capture.
