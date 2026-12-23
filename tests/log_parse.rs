@@ -3,6 +3,9 @@ use std::io::Cursor;
 use velocheck::log::{analyze, parse::clean};
 use velocheck::model::{Completion, LogFormat, LogReport};
 
+/// A first line that marks a log as Velociraptor's.
+const MARKER: &str = "[INFO] 2026-01-01T00:00:00Z Loaded embedded config\n";
+
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn run(log: impl AsRef<[u8]>, embedded: bool) -> Option<LogReport> {
@@ -14,13 +17,13 @@ fn text(messages: &[&str]) -> LogReport {
         .iter()
         .map(|m| format!("[INFO] 2026-01-01T00:00:00Z {m}\r\n"))
         .collect();
-    run(log, false).expect("a Velociraptor log")
+    run(format!("{MARKER}{log}"), false).expect("a Velociraptor log")
 }
 
 #[test]
 fn text_complete() {
     let log = format!(
-        "[INFO] 2026-01-01T00:00:00Z Starting collection on HOST01\n\
+        "[INFO] 2026-01-01T00:00:00Z Starting Velociraptor on HOST01\n\
          [INFO] 2026-01-01T00:05:00Z Container hash {HASH}\n"
     );
     let report = run(log, false).unwrap();
@@ -79,17 +82,16 @@ fn empty_and_continued_messages() {
     let log = "[INFO] 2026-01-01T00:00:00Z Query Stats:\n\
                {\"rows\": 1}\n\
                [INFO] 2026-01-01T00:01:00Z\n";
-    let report = run(log, false).unwrap();
+    let report = run(format!("{MARKER}{log}"), false).unwrap();
     assert_eq!(report.format, LogFormat::Text);
-    assert_eq!(report.lines, 3);
+    assert_eq!(report.lines, 4);
     assert_eq!(report.last_message.as_deref(), Some("{\"rows\": 1}"));
     assert_eq!(report.ended.as_deref(), Some("2026-01-01T00:01:00Z"));
 }
 
 #[test]
 fn json_complete() {
-    let start =
-        r#"{"level":"info","msg":"Starting collection on HOST01\n","time":"2026-01-01T00:00:00Z"}"#;
+    let start = r#"{"level":"info","msg":"Autoexec with parameters on HOST01\n","time":"2026-01-01T00:00:00Z"}"#;
     let done = r#"{"level":"info","msg":"Collection completed in 229 Seconds\n","time":"2026-01-01T00:03:49Z"}"#;
 
     let report = run(format!("{start}\n{done}\n"), false).unwrap();
@@ -120,10 +122,69 @@ fn embedded_is_unknown() {
 
 #[test]
 fn extracted_embedded_log_is_unknown() {
-    let log = r#"{"level":"DEFAULT","message":"Starting collection on HOST01"}"#;
-    let report = run(log, false).unwrap();
-    assert_eq!(report.format, LogFormat::Embedded);
-    assert_eq!(report.completion, Completion::Unknown);
+    for key in ["client_time", "_ts"] {
+        let log = format!(r#"{{"{key}":1767225600,"level":"DEFAULT","message":"Starting"}}"#);
+        let report = run(log, false).expect(key);
+        assert_eq!(report.format, LogFormat::Embedded);
+        assert_eq!(report.completion, Completion::Unknown);
+    }
+    assert!(run(r#"{"level":"DEFAULT","message":"Starting"}"#, false).is_none());
+}
+
+#[test]
+fn embedded_times_come_from_epoch_seconds() {
+    let log = concat!(
+        r#"{"_ts":1,"client_time":1767225600,"level":"DEFAULT","message":"Starting collection of X\n"}"#,
+        "\n",
+        r#"{"_ts":1767225901,"level":"DEFAULT","message":"Collected 1 file"}"#,
+    );
+    let report = run(log, true).unwrap();
+    assert_eq!(report.started.as_deref(), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(report.ended.as_deref(), Some("2026-01-01T00:05:01Z"));
+}
+
+#[test]
+fn epoch_seconds_convert_to_utc() {
+    let started = |seconds: &str| {
+        let log = format!(r#"{{"_ts":{seconds},"level":"DEFAULT","message":"x"}}"#);
+        run(log, true).unwrap().started
+    };
+    for (seconds, expected) in [
+        ("0", "1970-01-01T00:00:00Z"),
+        ("951782400", "2000-02-29T00:00:00Z"),
+        ("1767225599", "2025-12-31T23:59:59Z"),
+        ("4107542400", "2100-03-01T00:00:00Z"),
+        ("253402300799", "9999-12-31T23:59:59Z"),
+    ] {
+        assert_eq!(started(seconds).as_deref(), Some(expected));
+    }
+    for seconds in ["-1", "253402300800", "9223372036854775807", "\"soon\""] {
+        assert_eq!(started(seconds), None, "{seconds}");
+    }
+}
+
+#[test]
+fn another_apps_log_is_none() {
+    let text = "[INFO] 2026-01-01T00:00:00Z Server listening on port 80\n";
+    assert!(run(text, false).is_none());
+    let json = r#"{"level":"info","msg":"Server listening","time":"2026-01-01T00:00:00Z"}"#;
+    assert!(run(json, false).is_none());
+}
+
+#[test]
+fn each_marker_identifies_a_log() {
+    for marker in [
+        "VELOCIRAPTOR",
+        "loaded embedded CONFIG",
+        "Autoexec with parameters",
+        "Org Manager",
+        "Root Org",
+    ] {
+        let log = format!("[INFO] 2026-01-01T00:00:00Z x {marker} y\n");
+        assert!(run(log, false).is_some(), "{marker}");
+    }
+    // A marker alone, with no log line shape, is not enough.
+    assert!(run("Notes about Velociraptor\n", false).is_none());
 }
 
 #[test]
@@ -135,18 +196,23 @@ fn unrelated_log_is_none() {
 
 #[test]
 fn only_first_50_non_empty_lines_identify_a_log() {
-    let log_line = "[INFO] 2026-01-01T00:00:00Z Starting collection on HOST01\n";
-    let banner = |n| "banner\n\n".repeat(n) + log_line;
+    let banner = |n| "banner\n\n".repeat(n) + MARKER;
     assert_eq!(run(banner(49), false).unwrap().lines, 99);
     assert!(run(banner(50), false).is_none());
+
+    // The marker must be within those lines too.
+    let shaped = "[INFO] 2026-01-01T00:00:00Z x\n";
+    assert!(run(shaped.repeat(49) + MARKER, false).is_some());
+    assert!(run(shaped.repeat(50) + MARKER, false).is_none());
 }
 
 #[test]
 fn invalid_utf8_and_blank_messages_ok() {
     let log = b"\xef\xbb\xbf[INFO] 2026-01-01T00:00:00Z \n\n\
+                [INFO] 2026-01-01T00:00:00Z Loaded embedded config\n\
                 [INFO] 2026-01-01T00:00:01Z bad \xff\xfe name\n";
     let report = run(log, false).unwrap();
-    assert_eq!(report.lines, 3);
+    assert_eq!(report.lines, 4);
     assert_eq!(report.started.as_deref(), Some("2026-01-01T00:00:00Z"));
     assert_eq!(
         report.last_message.as_deref(),
@@ -157,7 +223,7 @@ fn invalid_utf8_and_blank_messages_ok() {
 #[test]
 fn line_over_1mib_is_capped() {
     let log = format!(
-        "[INFO] 2026-01-01T00:00:00Z {}\n[INFO] 2026-01-01T00:00:01Z Container hash {HASH}\n",
+        "[INFO] 2026-01-01T00:00:00Z Velociraptor {}\n[INFO] 2026-01-01T00:00:01Z Container hash {HASH}\n",
         "a".repeat(3 << 20)
     );
     let report = run(&log, false).unwrap();

@@ -9,8 +9,18 @@ use regex::Regex;
 
 use crate::model::{Completion, LogFormat, LogReport};
 
-/// A log must show a recognizable line within this many non-empty lines.
+/// A log must identify itself within this many non-empty lines.
 const DETECTION_LINES: u32 = 50;
+
+/// Text, in lower case, that tells a Velociraptor log from another program's
+/// log with the same line shape.
+const MARKERS: [&str; 5] = [
+    "velociraptor",
+    "loaded embedded config",
+    "autoexec with parameters",
+    "org manager",
+    "root org",
+];
 
 static CONTAINER_HASH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Container hash ([0-9a-fA-F]{64})\b").unwrap());
@@ -21,7 +31,7 @@ static TEMP_FILE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Analyzes a log one line at a time. `embedded` marks the `log.json` found
-/// inside a capture. Returns `None` if this is not a Velociraptor log.
+/// inside a capture, which needs no marker. Returns `None` if this is not a Velociraptor log.
 pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<LogReport>> {
     let mut report = LogReport {
         format: LogFormat::Text,
@@ -37,7 +47,8 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
         findings: Vec::new(),
     };
     let mut format = None;
-    let mut unrecognized_lines = 0;
+    let mut identified = false;
+    let mut detection_lines = 0;
     let mut collection_completed = false;
     let mut buffer = Vec::new();
 
@@ -51,9 +62,11 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
 
         let line = parse::parse_line(text, embedded);
         format = format.or(line.format);
-        if format.is_none() {
-            unrecognized_lines += 1;
-            if unrecognized_lines == DETECTION_LINES {
+        if !identified {
+            detection_lines += 1;
+            // Only `log.json` has epoch times, so they identify an extracted one.
+            identified |= embedded || line.epoch_time || has_marker(text);
+            if detection_lines == DETECTION_LINES && !(identified && format.is_some()) {
                 return Ok(None);
             }
         }
@@ -70,7 +83,7 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
         report.last_message = Some(line.message);
     }
 
-    let Some(format) = format else {
+    let Some(format) = format.filter(|_| identified) else {
         return Ok(None);
     };
     report.format = format;
@@ -82,6 +95,11 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
         LogFormat::Text | LogFormat::JsonLines => Completion::StoppedEarly,
     };
     Ok(Some(report))
+}
+
+fn has_marker(text: &str) -> bool {
+    let text = text.to_lowercase();
+    MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// Picks up the run settings and results that a message states.

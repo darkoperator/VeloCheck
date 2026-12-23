@@ -29,6 +29,8 @@ pub(super) struct Line {
     /// anything unrecognized.
     pub format: Option<LogFormat>,
     pub time: Option<String>,
+    /// The time was given in epoch seconds, as only `log.json` does.
+    pub epoch_time: bool,
     pub message: String,
 }
 
@@ -82,12 +84,14 @@ pub(super) fn parse_line(text: &str, embedded: bool) -> Line {
         return Line {
             format: Some(LogFormat::Text),
             time: Some(found[1].to_string()),
+            epoch_time: false,
             message: tidy(found.get(2).map_or("", |message| message.as_str())),
         };
     }
     Line {
         format: None,
         time: None,
+        epoch_time: false,
         message: tidy(text),
     }
 }
@@ -104,15 +108,49 @@ fn parse_json(text: &str, embedded: bool) -> Option<Line> {
         Some(message) => (message, LogFormat::JsonLines),
         None => (record.get("message")?.as_str()?, LogFormat::Embedded),
     };
+    let epoch = ["client_time", "_ts"]
+        .iter()
+        .find_map(|key| utc_from_epoch(record.get(key)?.as_i64()?));
     Some(Line {
         format: Some(if embedded {
             LogFormat::Embedded
         } else {
             format
         }),
-        time: record.get("time").and_then(Value::as_str).map(tidy),
+        epoch_time: epoch.is_some(),
+        time: record
+            .get("time")
+            .and_then(Value::as_str)
+            .map(tidy)
+            .or(epoch),
         message: tidy(message),
     })
+}
+
+/// Formats epoch seconds as `2026-01-01T00:00:00Z`, for years 1970 to 9999.
+fn utc_from_epoch(seconds: i64) -> Option<String> {
+    if !(0..=253_402_300_799).contains(&seconds) {
+        return None;
+    }
+    let (days, time) = (seconds / 86_400, seconds % 86_400);
+    // Howard Hinnant's `civil_from_days`: count in 400-year eras of years that
+    // start on 1 March, so that the leap day falls last.
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = (march_month + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    ))
 }
 
 fn tidy(text: &str) -> String {
