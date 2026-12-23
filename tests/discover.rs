@@ -1519,3 +1519,19 @@ fn unfinished_downloads_and_empty_lone_logs_are_skipped_visibly() {
     let report = check(&[dir.path()]);
     assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
 }
+
+#[test]
+fn warnings_are_counted_for_an_unmatched_zip_too() {
+    let warning = r#"{"client_time":1767225600,"level":"ERROR","message":"Something odd"}"#;
+    let good = stored_zip(&capture_with_log(warning.as_bytes()));
+    let (dir, _, _) = apart(&good, &log_for(b"other zip"));
+    let report = check(&[dir.path()]);
+    let diagnosis = &report.captures[0].diagnosis;
+    assert_eq!(diagnosis.verdict, Pass);
+    assert_eq!(
+        diagnosis.conclusion,
+        format!(
+            "The zip is intact. {NO_LOG_MATCHES} The log also has 1 warning that does not change this result; review it."
+        )
+    );
+}

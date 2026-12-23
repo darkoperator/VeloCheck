@@ -52,7 +52,8 @@ pub(crate) fn diagnose_unmatched(zip: &ZipReport, log: Option<&LogReport>) -> Di
     let unmatched = no_match("log", "zip", zip.sha256.is_none());
     if diagnosis.verdict == Verdict::Pass {
         // The usual text would say that there is no log.
-        diagnosis.conclusion = format!("The zip is intact. {unmatched}");
+        let warnings = log.map(warnings_note).unwrap_or_default();
+        diagnosis.conclusion = format!("The zip is intact. {unmatched}{warnings}");
     } else {
         diagnosis.conclusion += &format!(" {unmatched}");
     }
@@ -91,8 +92,23 @@ fn intact(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     };
     Diagnosis {
         verdict: Verdict::Pass,
-        conclusion: conclusion.to_string(),
+        conclusion: conclusion.to_string() + &log.map(warnings_note).unwrap_or_default(),
         actions: Vec::new(),
+    }
+}
+
+/// Points out the warnings in the log of a zip that passes.
+fn warnings_note(log: &LogReport) -> String {
+    let warnings = log
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Warning);
+    match warnings.map(|f| f.count).sum() {
+        0 => String::new(),
+        1 => " The log also has 1 warning that does not change this result; review it.".to_string(),
+        count => format!(
+            " The log also has {count} warnings that do not change this result; review them."
+        ),
     }
 }
 
@@ -291,10 +307,14 @@ fn damaged_entries(
     (conclusion, actions)
 }
 
-/// How many files are damaged, and whether all others are known to be good.
+/// How many entries are damaged, and whether all others are known to be good.
 fn damaged_count(zip: &ZipReport, bad: &Finding) -> String {
     let damaged = match bad.count {
         1 => "1 file inside the zip is damaged".to_string(),
+        // A name that is damaged twice is one file.
+        count if has(zip, "split-file") && (bad.examples.len() as u64) < count => {
+            format!("{count} entries inside the zip are damaged")
+        }
         count => format!("{count} files inside the zip are damaged"),
     };
     // An entry that cannot be read may also be among the damaged ones, so

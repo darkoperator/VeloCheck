@@ -817,3 +817,48 @@ fn a_file_that_is_not_a_zip_is_not_blamed_on_the_disk() {
         assert_eq!(d.actions.len(), 2, "{d:?}");
     }
 }
+
+#[test]
+fn pass_counts_the_warnings_in_the_log() {
+    let passed = "The zip is intact and matches the log's hash.";
+    let warned = with(good_log(), Severity::Warning, "unrecognized");
+    let d = check(Some(&zip(Intact)), Some(&warned), Pass);
+    assert_eq!(
+        d.conclusion,
+        format!("{passed} The log also has 1 warning that does not change this result; review it.")
+    );
+    assert!(d.actions.is_empty(), "{d:?}");
+
+    let mut warned = with(warned, Severity::Warning, "file-not-scanned");
+    warned.findings[0].count = 4;
+    let d = check(Some(&zip(Intact)), Some(&warned), Pass);
+    assert_eq!(
+        d.conclusion,
+        format!(
+            "{passed} The log also has 5 warnings that do not change this result; review them."
+        )
+    );
+
+    let quiet = with(good_log(), Severity::Harmless, "protected-process");
+    let d = check(Some(&zip(Intact)), Some(&quiet), Pass);
+    assert_eq!(d.conclusion, passed);
+}
+
+#[test]
+fn copies_with_one_name_are_not_counted_as_files() {
+    let mut zip = bad_entries(3, &["split-file"]);
+    zip.findings[0].examples = vec!["a".to_string(), "b".to_string()];
+    let d = check(Some(&zip), None, Fail);
+    says(
+        &d,
+        "3 entries inside the zip are damaged; the rest were verified.",
+    );
+
+    // One damaged piece each of three files.
+    zip.findings[0].examples.push("c".to_string());
+    let d = check(Some(&zip), None, Fail);
+    says(
+        &d,
+        "3 files inside the zip are damaged; the rest were verified.",
+    );
+}
