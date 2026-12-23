@@ -129,11 +129,12 @@ fn tempfile_backing() {
 
 #[test]
 fn no_bundled_tools() {
-    assert_class(
+    for message in [
         "Unable to open file /uploads/inventory.csv zip: not a valid zip file",
-        Harmless,
-        "no-bundled-tools",
-    );
+        "Unable to open file /uploads/inventory.csv: zip: not a valid zip file",
+    ] {
+        assert_class(message, Harmless, "no-bundled-tools");
+    }
 }
 
 #[test]
@@ -402,5 +403,132 @@ fn unprefixed_crash_line_in_a_text_log_is_classified() {
         let report = analyze(Cursor::new(log), false).unwrap().unwrap();
         assert_eq!(codes(&report.findings), ["crash"], "{line}");
         assert_eq!(report.findings[0].severity, Critical);
+    }
+}
+
+#[test]
+fn recovered_panic_is_not_a_crash() {
+    for message in [
+        "PANIC: runtime error: invalid memory address or nil pointer dereference",
+        "PANIC runtime error: index out of range [3] with length 3",
+    ] {
+        assert_class(message, Warning, "artifact-error");
+        let report = text(&[message]);
+        assert_eq!(
+            report.findings[0].title,
+            "Part of an artifact failed inside Velociraptor"
+        );
+    }
+    assert_class(
+        "panic: runtime error: index out of range",
+        Critical,
+        "crash",
+    );
+    assert_class("fatal error: concurrent map writes", Critical, "crash");
+    // A stated critical cause still wins.
+    assert_class(
+        "PANIC: write: no space left on device",
+        Critical,
+        "out-of-space",
+    );
+}
+
+#[test]
+fn missing_fields_are_one_finding() {
+    let messages: Vec<_> = (0..200)
+        .map(|n| format!("Symbol Field{n} not found. Current Scope is [Error, denied]"))
+        .collect();
+    assert_class(&messages[0], Info, "missing-field");
+    let messages: Vec<_> = messages.iter().map(String::as_str).collect();
+    let report = text(&messages);
+    assert_eq!(codes(&report.findings), ["missing-field"]);
+    let finding = &report.findings[0];
+    assert_eq!(
+        finding.title,
+        "An artifact's query used a field that does not exist"
+    );
+    assert_eq!(finding.count, 200);
+    assert_eq!(finding.examples, messages[..100]);
+    // Only at the start of a message.
+    assert_eq!(classify("x: Symbol a not found. Current Scope is []"), None);
+    assert_eq!(classify("Symbol server found. Current Scope is []"), None);
+}
+
+#[test]
+fn protected_process_memory() {
+    assert_class(
+        "vad: OpenProcess for pid  1 (a.exe) : Access is denied.",
+        Harmless,
+        "protected-process",
+    );
+    assert_class(
+        "vad: OpenProcess for pid  1 (a.exe) : Operation failed.",
+        Warning,
+        "unrecognized",
+    );
+}
+
+#[test]
+fn file_not_scanned() {
+    for message in [
+        r"yara: Failed to open C:\a\b.dll: Access is denied.",
+        r"yara: Failed to open C:\timed out\b.dll with accessor auto: Access is denied.",
+    ] {
+        assert_class(message, Warning, "file-not-scanned");
+    }
+    let report = text(&[r"yara: Failed to open C:\a.dll: Access is denied."]);
+    assert_eq!(report.findings[0].title, "A file could not be scanned");
+}
+
+#[test]
+fn scan_retry() {
+    for message in [
+        r"Directly scanning file C:\a\b.dll failed, will use accessor",
+        r"yara: Directly scanning file C:\a\b.dll failed, will use accessor",
+    ] {
+        assert_class(message, Harmless, "scan-retry");
+    }
+}
+
+#[test]
+fn file_not_parsed() {
+    for message in [
+        r"Unable to open file C:\a\b.dat: The system cannot find the file specified.",
+        r"parse_ese: Unable to open file C:\a\b.dat: Access is denied.",
+        r"srum_lookup_id: ReadCatalog: Unable to open file C:\a\b.dat: Access is denied.",
+        r"Unable to open file C:\uploads\inventory.csv: zip: not a valid zip file",
+    ] {
+        assert_class(message, Warning, "file-not-parsed");
+    }
+    let report = text(&[r"Unable to open file C:\a.dat: Access is denied."]);
+    assert_eq!(
+        report.findings[0].title,
+        "A file could not be opened for parsing"
+    );
+    // An upload is a file that was not collected, whatever its path.
+    assert_class(
+        r"upload: Unable to open file C:\a.dat: Access is denied.",
+        Warning,
+        "file-not-collected",
+    );
+}
+
+#[test]
+fn a_path_cannot_make_a_new_rule_match() {
+    for (message, code) in [
+        (
+            r"upload: Unable to open C:\x\Directly scanning file a failed, will use accessor",
+            "file-not-collected",
+        ),
+        (
+            r"yara: Failed to open C:\vad OpenProcess for pid 1\Access is denied: x",
+            "file-not-scanned",
+        ),
+        (
+            r"parse_ese: Unable to open file C:\PANIC\panic\fatal error\a: x",
+            "file-not-parsed",
+        ),
+    ] {
+        assert_class(message, Warning, code);
     }
 }

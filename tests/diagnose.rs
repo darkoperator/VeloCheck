@@ -177,6 +177,8 @@ fn log_gaps_warn() {
         "timeout",
         "corrupt-source",
         "possible-resource-limit",
+        "artifact-error",
+        "file-not-parsed",
     ] {
         let log = with(good_log(), Severity::Warning, code);
         let d = check(Some(&zip(Intact)), Some(&log), Warn);
@@ -188,9 +190,11 @@ fn log_gaps_warn() {
 }
 
 #[test]
-fn unrecognized_alone_passes() {
-    let log = with(good_log(), Severity::Warning, "unrecognized");
-    check(Some(&zip(Intact)), Some(&log), Pass);
+fn findings_that_are_not_gaps_pass() {
+    for code in ["unrecognized", "file-not-scanned"] {
+        let log = with(good_log(), Severity::Warning, code);
+        check(Some(&zip(Intact)), Some(&log), Pass);
+    }
 }
 
 #[test]

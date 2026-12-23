@@ -7,8 +7,10 @@ use crate::model::{
 };
 
 /// Log findings that leave holes in an otherwise finished collection.
-const GAP_CODES: [&str; 4] = [
+const GAP_CODES: [&str; 6] = [
     "file-not-collected",
+    "file-not-parsed",
+    "artifact-error",
     "timeout",
     "corrupt-source",
     "possible-resource-limit",

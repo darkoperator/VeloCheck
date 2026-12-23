@@ -36,13 +36,19 @@ static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
 const RULES: &[(&str, Severity, &str, &str)] = &[
     (r"(?:^|: )(?:(?:there is )?not enough space on the disk|no space left on device)|(?:^|: )disk full\.?$",
         Severity::Critical, "out-of-space", "Ran out of disk space"),
-    (r"(?:^|: )(?:panic|fatal error):",
+    (r"(?:^|: )(?:(?-i:panic)|fatal error):",
         Severity::Critical, "crash", "Velociraptor crashed"),
     (r"(?:^|: )(?:MemoryError\b|(?:exceeded )?memory limit)",
         Severity::Critical, "memory-limit", "Memory limit reached"),
+    // Logged by Velociraptor, which recovers and goes on; Go's own crash
+    // output is in lower case.
+    (r"^(?-i:PANIC):? ",
+        Severity::Warning, "artifact-error", "Part of an artifact failed inside Velociraptor"),
+    (r"^yara: Failed to open ",
+        Severity::Warning, "file-not-scanned", "A file could not be scanned"),
     (r"Timeout Error|timed out",
         Severity::Warning, "timeout", "A collection step timed out"),
-    (r"^token:.*Access is denied|^modules:.*Module32First",
+    (r"^token:.*Access is denied|^modules:.*Module32First|^vad: OpenProcess for pid .*: Access is denied",
         Severity::Harmless, "protected-process", "Protected Windows process could not be read"),
     (r"^Materialize of LET.*switch to tempfile backing",
         Severity::Harmless, "tempfile-backing", "Large result set buffered in a temp file"),
@@ -50,8 +56,12 @@ const RULES: &[(&str, Severity, &str, &str)] = &[
         Severity::Harmless, "no-bundled-tools", "No bundled tools inside an uploaded file"),
     (r"^Globber:.*(?:GetFileInformationByHandle.*GLOBALROOT|GLOBALROOT.*GetFileInformationByHandle)",
         Severity::Harmless, "raw-disk-probe", "Raw disk device probe"),
+    (r"^(?:yara: )?Directly scanning file .* failed, will use accessor",
+        Severity::Harmless, "scan-retry", "File scanned again in another way"),
     (r"upload: Unable to open",
         Severity::Warning, "file-not-collected", "A file was not collected"),
+    (r"^(?:\w+: )*Unable to open file ",
+        Severity::Warning, "file-not-parsed", "A file could not be opened for parsing"),
     (r"Corruption detected|Unable to parse",
         Severity::Warning, "corrupt-source", "Corrupt or unreadable source data"),
     (r"wmi:.*Invalid namespace",
@@ -81,9 +91,24 @@ pub(super) fn is_progress(message: &str) -> bool {
     PROGRESS.is_match(message)
 }
 
+/// Whether a message says that a query named an unknown field. A log can hold
+/// millions of these, each with a long list of variables, so no regex is used.
+fn is_missing_field(message: &str) -> bool {
+    message
+        .strip_prefix("Symbol ")
+        .is_some_and(|rest| rest.contains(" not found."))
+}
+
 /// The severity, code and title for a cleaned message, or `None` if it is
 /// progress or matches no rule.
 pub fn classify(message: &str) -> Option<(Severity, &'static str, &'static str)> {
+    if is_missing_field(message) {
+        return Some((
+            Severity::Info,
+            "missing-field",
+            "An artifact's query used a field that does not exist",
+        ));
+    }
     // `is_match` first: it allocates nothing, and most lines match no rule.
     if is_progress(message) || !RULE_SET.is_match(message) {
         return None;
