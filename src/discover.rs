@@ -845,10 +845,9 @@ impl Run<'_> {
             .filter_map(|path| path.strip_suffix(CAPTURE_MARKER))
             .filter(|folder| folder.is_empty() || folder.ends_with('/'))
             .collect();
-        if is_capture && !extracted.contains("") {
-            // An encrypted capture, whose `data.zip` is the capture itself.
-            return Inside::default();
-        }
+        // Its `data.zip` is then the capture itself, which was already reported
+        // as encrypted.
+        let is_protected = is_capture && !extracted.contains("");
         // The outermost evidence folder that holds the path.
         let evidence_folder = |path: &str| {
             path.match_indices('/')
@@ -877,6 +876,7 @@ impl Run<'_> {
             .map(|(entry, path)| Member { entry, path })
             .filter(|member| !member.path.split('/').any(is_macos_stub))
             .filter(|member| evidence_folder(member.path).is_none())
+            .filter(|member| !(is_protected && member.entry.is_protected_capture()))
             .collect();
         members.sort_by_key(|member| member.path);
         let zips: Vec<&Member> = members

@@ -164,6 +164,12 @@ impl Entry {
     pub fn is_stored(&self) -> bool {
         self.method == STORED
     }
+
+    /// Whether this is the `data.zip` in which a protected collection keeps its
+    /// members.
+    pub fn is_protected_capture(&self) -> bool {
+        self.is_encrypted() && *self.name == *b"data.zip"
+    }
 }
 
 /// Access to the entries of a zip, without checking their contents: that is
@@ -612,8 +618,7 @@ fn check_names(entries: &[Entry], damaged: &HashSet<&[u8]>, findings: &mut Vec<F
 
     let has = |name: &str| copies.contains_key(name.as_bytes());
     if !has("collection_context.json") {
-        // An encrypted capture keeps its members inside `data.zip`.
-        return has("metadata.json") && has("data.zip");
+        return has("metadata.json") && entries.iter().any(Entry::is_protected_capture);
     }
     let missing: Vec<&str> = EXPECTED_MEMBERS
         .into_iter()

@@ -1238,3 +1238,63 @@ fn evidence_folder_that_was_searched_is_not_listed_as_skipped() {
         assert!(only_line(&report.skipped).ends_with("an extracted capture that was not checked"));
     }
 }
+
+/// A stored bundle whose `data.zip` is encrypted, as in a protected capture.
+fn with_encrypted_data_zip(others: &[(&str, &[u8])]) -> Vec<u8> {
+    let options = SimpleFileOptions::default().compression_method(Stored);
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "data.zip",
+            options.with_aes_encryption(AesMode::Aes256, "secret"),
+        )
+        .unwrap();
+    writer.write_all(b"protected").unwrap();
+    for (name, data) in others {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn data_zip_that_is_not_encrypted_is_checked_with_its_siblings() {
+    let good = stored_zip(CAPTURE);
+    let cut = truncate(&good, 70);
+    let report = check_bundle(&[
+        ("metadata.json", b"{}"),
+        ("data.zip", cut),
+        ("HOST02.zip", cut),
+    ]);
+    let capture = only(&report);
+    assert_eq!(
+        verdicts(&capture.children),
+        [("HOST02.zip", Fail), ("data.zip", Fail)]
+    );
+    assert_eq!(capture.diagnosis.verdict, Fail);
+}
+
+#[test]
+fn siblings_of_an_encrypted_data_zip_are_checked() {
+    let good = stored_zip(CAPTURE);
+    let zip = with_encrypted_data_zip(&[
+        ("metadata.json", b"{}"),
+        ("HOST02.zip", truncate(&good, 70)),
+        ("HOST03.log", &log_for(b"zip")),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "C.zip", &zip)]);
+    let capture = only(&report);
+    assert!(capture.zip.as_ref().unwrap().is_capture);
+    assert_eq!(
+        verdicts(&capture.children),
+        [("HOST02.zip", Fail), ("HOST03.log", Warn)]
+    );
+    assert_eq!(capture.diagnosis.verdict, Fail);
+
+    // On its own, a protected capture is only partly verified.
+    let zip = with_encrypted_data_zip(&[("metadata.json", b"{}")]);
+    let report = check(&[&write_file(dir.path(), "C.zip", &zip)]);
+    assert!(only(&report).children.is_empty());
+    assert_eq!(only(&report).diagnosis.verdict, Warn);
+}

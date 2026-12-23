@@ -1,6 +1,6 @@
 mod common;
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -8,7 +8,7 @@ use velocheck::model::{Finding, Severity, ZipReport, ZipState};
 use velocheck::source::Source;
 use velocheck::zipcheck::check;
 use zip::write::SimpleFileOptions;
-use zip::{AesMode, CompressionMethod};
+use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use common::{
     CAPTURE, SPLIT_NAME, deflated_zip, positions, replace, split_zip, stored_zip, truncate,
@@ -83,12 +83,32 @@ fn unrelated_zip_is_not_a_capture() {
     assert!(report.findings.is_empty());
 }
 
+/// What Velociraptor writes when a collection is protected: the capture itself
+/// is in an encrypted `data.zip`.
+fn encrypted_capture() -> Vec<u8> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("metadata.json", options).unwrap();
+    writer.write_all(b"{}").unwrap();
+    let encrypted = options.with_aes_encryption(AesMode::Aes256, "password");
+    writer.start_file("data.zip", encrypted).unwrap();
+    writer.write_all(b"x").unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
 #[test]
 fn encrypted_container_is_a_capture_without_member_check() {
+    let report = full(&encrypted_capture());
+    assert_eq!(report.state, ZipState::Partial);
+    assert!(report.is_capture);
+    assert_eq!(codes(&report), ["encrypted"]);
+}
+
+#[test]
+fn data_zip_that_is_not_encrypted_does_not_make_a_capture() {
     let report = full(&stored_zip(&[("metadata.json", b"{}"), ("data.zip", b"x")]));
     assert_eq!(report.state, ZipState::Intact);
-    assert!(report.is_capture);
-    assert!(report.findings.is_empty());
+    assert!(!report.is_capture);
 }
 
 #[test]
