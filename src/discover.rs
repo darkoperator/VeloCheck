@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::diagnose::{Hashes, ZipOfLog, diagnose, diagnose_unmatched, without_zip};
+use crate::diagnose::{Hashes, NotUsed, ZipOfLog, diagnose, diagnose_unmatched, without_zip};
 use crate::log::{self, parse::clean};
 use crate::model::{Completion, Diagnosis, LogReport, Severity, Verdict, ZipReport, ZipState};
 use crate::source::{Source, is_read_failure};
@@ -85,30 +86,33 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
             .collect(),
         ..DiskLogs::default()
     };
-    // Comparing each zip with each log would be slow in a folder of thousands.
     let mut logs_by_name: HashMap<_, Vec<&FoundFile>> = HashMap::new();
     for log in &logs {
         for place in &log.places {
-            let name = file_name(&place.entry);
-            for name in BTreeSet::from([stem(&name), without_browser_suffix(stem(&name))]) {
-                let key = (place.entry.parent(), name.to_string());
-                logs_by_name.entry(key).or_default().push(log);
+            for name in LooseName::of_log(&file_name(&place.entry)) {
+                let logs = logs_by_name.entry((place.entry.parent(), name));
+                logs.or_default().push(log);
             }
         }
     }
+    // Zips with the same loose name share a list: comparing each zip with each
+    // log would be slow in a folder of thousands.
+    let mut loose_logs: HashMap<_, Rc<[LogId]>> = HashMap::new();
     let mut found = Vec::new();
     for zip in &zips {
         let mut by_name = disk_logs.beside(zip, &mut run);
-        let keys = zip.places.iter().flat_map(|place| {
-            let (folder, name) = (place.entry.parent(), file_name(&place.entry));
-            let start = without_browser_suffix(stem(&name)).to_string();
-            [(folder, start), (folder, name)]
-        });
-        for log in keys.filter_map(|key| logs_by_name.get(&key)).flatten() {
-            if log.is_loosely_named_after(zip)
-                && let LogFile::Log(id) = disk_logs.read(&log.path, &log.real, &mut run)
-            {
-                by_name.add(id, NameMatch::Loose);
+        for place in &zip.places {
+            for name in LooseName::of_zip(&file_name(&place.entry)) {
+                let key = (place.entry.parent(), name);
+                let Some(logs) = logs_by_name.get(&key) else {
+                    continue;
+                };
+                let ids = loose_logs.entry(key).or_insert_with(|| {
+                    let files = logs.iter();
+                    let files = files.map(|log| disk_logs.read(&log.path, &log.real, &mut run));
+                    files.filter_map(LogFile::id).collect()
+                });
+                by_name.loose.push(Rc::clone(ids));
             }
         }
         let name = zip.path.display().to_string();
@@ -136,8 +140,8 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
                 }
             }
             LogFile::Unreadable => {}
-            _ if disk_logs.listed.contains(&file.real) => {}
             LogFile::Other if file.is_named() => {
+                disk_logs.useless.remove(&file.real);
                 let reason = if has_extension(&name, "log") {
                     NOT_A_LOG
                 } else {
@@ -145,10 +149,16 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
                 };
                 run.error(&name, reason);
             }
-            LogFile::Empty if file.is_named() => run.error(&name, EMPTY_LOG),
+            LogFile::Empty if file.is_named() => {
+                disk_logs.useless.remove(&file.real);
+                run.error(&name, EMPTY_LOG);
+            }
             LogFile::Empty if !disk_logs.tried.contains(&file.real) => run.skip(&name, EMPTY_LOG),
             LogFile::Other | LogFile::Empty => {}
         }
+    }
+    for (place, reason) in disk_logs.useless.values() {
+        run.skip(place, reason);
     }
     found.extend(disk_logs.files.values().filter_map(|file| match *file {
         LogFile::Log(id) => {
@@ -208,18 +218,6 @@ struct FoundFile {
 impl FoundFile {
     fn is_named(&self) -> bool {
         self.places.iter().any(|place| place.named)
-    }
-
-    /// Whether this is a log that could belong to the zip if no log had a closer
-    /// name.
-    fn is_loosely_named_after(&self, zip: &Self) -> bool {
-        self.places.iter().any(|log| {
-            let name = [file_name(&log.entry)];
-            zip.places.iter().any(|zip| {
-                zip.entry.parent() == log.entry.parent()
-                    && pick_log(&file_name(&zip.entry), &name).is_some()
-            })
-        })
     }
 
     fn add_place(&mut self, path: &Path, entry: PathBuf, named: bool) {
@@ -452,6 +450,22 @@ enum LogFile {
 }
 
 impl LogFile {
+    fn id(self) -> Option<LogId> {
+        match self {
+            Self::Log(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Why this is not a log at all, if it could be read.
+    fn useless(self) -> Option<&'static str> {
+        match self {
+            Self::Empty => Some(EMPTY_LOG),
+            Self::Other => Some(NOT_A_LOG),
+            Self::Log(_) | Self::Unreadable => None,
+        }
+    }
+
     /// Why this is no use as the log of a zip.
     fn problem(self, name: String) -> Option<LogProblem> {
         match self {
@@ -466,8 +480,9 @@ impl LogFile {
 /// The names of the zips and logs in a folder.
 #[derive(Default)]
 struct Names {
-    zips: Vec<String>,
     logs: Vec<String>,
+    /// The zip that each log is the closest match for.
+    zips: HashMap<String, String>,
     /// Those of `logs` that must not be read: symlinks that the user did not
     /// name.
     unfollowed: HashSet<String>,
@@ -507,14 +522,15 @@ enum NameMatch {
     /// The best one beside another name of the zip, or one with the same name in
     /// the same bundle.
     Other,
-    /// Another log has a closer name.
-    Loose,
 }
 
 /// The logs that match a zip by name.
 #[derive(Default)]
 struct ByName {
     logs: Vec<(LogId, NameMatch)>,
+    /// All logs that would match if none had a closer name, in lists that zips
+    /// can share. They can repeat `logs`.
+    loose: Vec<Rc<[LogId]>>,
     /// Why the closest match is no use. The best log is then another one.
     problem: Option<LogProblem>,
 }
@@ -535,6 +551,30 @@ impl ByName {
     /// Whether nothing at all is known about the zip's log.
     fn is_missing(&self) -> bool {
         self.best().is_none() && self.problem.is_none()
+    }
+}
+
+/// What the names of a zip and a log have in common if `pick_log` can pair them.
+#[derive(PartialEq, Eq, Hash)]
+enum LooseName {
+    /// The name without its extension and browser suffix: `C (1).log`.
+    Download(String),
+    /// The whole name of the zip: `C.zip.log`.
+    Appended(String),
+}
+
+impl LooseName {
+    fn of_zip(name: &str) -> [Self; 2] {
+        Self::both(stem(name), name)
+    }
+
+    fn of_log(name: &str) -> [Self; 2] {
+        Self::both(stem(name), stem(name))
+    }
+
+    fn both(stem: &str, zip: &str) -> [Self; 2] {
+        let download = without_browser_suffix(stem).to_string();
+        [Self::Download(download), Self::Appended(zip.to_string())]
     }
 }
 
@@ -604,8 +644,9 @@ struct DiskLogs {
     named: HashSet<PathBuf>,
     /// Logs that match a zip by name, even if they are no use as a log.
     tried: HashSet<PathBuf>,
-    /// Files that are no use as a log, and were listed as skipped for that.
-    listed: HashSet<PathBuf>,
+    /// Files beside another name of a zip that are no use as a log: how they are
+    /// shown, and why. The key is the path without symlinks.
+    useless: BTreeMap<PathBuf, (String, &'static str)>,
     /// How the logs that were given or found are shown, by path without
     /// symlinks.
     shown: HashMap<PathBuf, String>,
@@ -631,24 +672,20 @@ impl DiskLogs {
             if at == 0 {
                 found.problem = file.problem(name);
             }
-            let reason = match file {
+            if let LogFile::Log(id) = file {
                 // Another log still gives findings when the closest gives none.
-                LogFile::Log(id) if found.best().is_none() => {
-                    found.add(id, NameMatch::Best);
-                    continue;
-                }
-                LogFile::Log(id) => {
-                    found.add(id, NameMatch::Other);
-                    continue;
-                }
-                LogFile::Empty => EMPTY_LOG,
-                LogFile::Other => NOT_A_LOG,
-                LogFile::Unreadable => continue,
-            };
-            // What is wrong with the closest match is said with the zip.
-            if at > 0 {
-                run.skip(&place, reason);
-                self.listed.insert(log.real);
+                let is_first = found.best().is_none();
+                let rank = if is_first {
+                    NameMatch::Best
+                } else {
+                    NameMatch::Other
+                };
+                found.add(id, rank);
+            } else if at > 0
+                // What is wrong with the closest match is said with the zip.
+                && let Some(reason) = file.useless()
+            {
+                self.useless.insert(log.real, (place, reason));
             }
         }
         found
@@ -689,16 +726,8 @@ impl DiskLogs {
     /// The name of a zip that the log belongs to.
     fn zip_beside(&mut self, log: &FoundFile, run: &mut Run) -> Option<String> {
         log.places.iter().find_map(|place| {
-            let log = [file_name(&place.path)];
             let names = self.names_beside(&place.path, run);
-            names
-                .zips
-                .iter()
-                .filter(|zip| pick_log(zip, &log).is_some())
-                // Another log can be a closer match.
-                .filter(|zip| pick_log(zip, &names.logs) == Some(&log[0]))
-                .min_by_key(|zip| (zip.len(), *zip))
-                .cloned()
+            names.zips.get(&file_name(&place.path)).cloned()
         })
     }
 
@@ -724,6 +753,7 @@ impl DiskLogs {
 
 fn list_names(folder: &Path, named: &HashSet<PathBuf>, run: &mut Run) -> Names {
     let mut names = Names::default();
+    let mut zips = Vec::new();
     let listed = fs::read_dir(folder).and_then(|entries| {
         for entry in entries {
             let entry = entry?;
@@ -738,7 +768,7 @@ fn list_names(folder: &Path, named: &HashSet<PathBuf>, run: &mut Run) -> Names {
                 continue;
             }
             if is_zip {
-                names.zips.push(name);
+                zips.push(name);
                 continue;
             }
             if is_link && !entry_path(&entry.path()).is_ok_and(|path| named.contains(&path)) {
@@ -751,6 +781,12 @@ fn list_names(folder: &Path, named: &HashSet<PathBuf>, run: &mut Run) -> Names {
     if let Err(error) = listed {
         let reason = format!("could not list the folder: {error}");
         run.error(&folder.display().to_string(), reason);
+    }
+    zips.sort_by_cached_key(|zip| (zip.len(), zip.clone()));
+    for zip in zips {
+        if let Some(log) = pick_log(&zip, &names.logs) {
+            names.zips.entry(log.to_string()).or_insert(zip);
+        }
     }
     names
 }
@@ -820,33 +856,62 @@ impl Member<'_> {
     }
 }
 
-/// Which of the logs in the folder of a zip in a bundle match it by name.
-fn name_matches(zip: &str, names: &[String], files: &[LogFile]) -> ByName {
-    let mut found = ByName::default();
-    let Some(closest) = pick_log(zip, names) else {
-        return found;
-    };
-    let logs = || names.iter().zip(files);
-    // Of several with this name, the last that is of use.
-    let same_name = || logs().rev().filter(|(name, _)| *name == closest);
-    let is_useless = |file: &LogFile| matches!(file, LogFile::Other | LogFile::Empty);
-    let best = same_name().find(|(_, file)| !is_useless(file));
-    if let Some((name, file)) = best.or_else(|| same_name().next()) {
-        found.problem = file.problem(name.clone());
-        if let LogFile::Log(id) = file {
-            found.add(*id, NameMatch::Best);
-        }
-    }
-    for (name, file) in logs() {
-        if let LogFile::Log(id) = file {
-            if name == closest {
-                found.add(*id, NameMatch::Other);
-            } else if pick_log(zip, std::slice::from_ref(name)).is_some() {
-                found.add(*id, NameMatch::Loose);
+/// The logs in one folder of a bundle.
+#[derive(Default)]
+struct BundleLogs {
+    names: Vec<String>,
+    /// For each name.
+    files: Vec<LogFile>,
+    by_name: HashMap<LooseName, Rc<[LogId]>>,
+    /// Which of `files` are no use as a log, with the line that says why.
+    useless: Vec<(usize, String)>,
+    /// Which of those a zip reports as its own log.
+    told: HashSet<usize>,
+}
+
+impl BundleLogs {
+    /// Fills `by_name`.
+    fn index(&mut self) {
+        let mut by_name: HashMap<_, Vec<LogId>> = HashMap::new();
+        for (name, file) in self.names.iter().zip(&self.files) {
+            if let LogFile::Log(id) = file {
+                for name in LooseName::of_log(name) {
+                    by_name.entry(name).or_default().push(*id);
+                }
             }
         }
+        let by_name = by_name.into_iter();
+        self.by_name = by_name.map(|(name, ids)| (name, ids.into())).collect();
     }
-    found
+
+    /// Which of the logs match a zip in the folder by name.
+    fn matches(&mut self, zip: &str) -> ByName {
+        let mut found = ByName::default();
+        let Some(closest) = pick_log(zip, &self.names) else {
+            return found;
+        };
+        // Of several with this name, the last that is of use.
+        let is_closest = |at: &usize| self.names[*at] == closest;
+        let same_name: Vec<_> = (0..self.names.len()).filter(is_closest).collect();
+        let is_of_use = |at: &&usize| self.files[**at].useless().is_none();
+        let best = same_name.iter().rfind(is_of_use).or(same_name.last());
+        if let Some(&best) = best {
+            found.problem = self.files[best].problem(closest.to_string());
+            if let LogFile::Log(id) = self.files[best] {
+                found.add(id, NameMatch::Best);
+            }
+            self.told.insert(best);
+        }
+        for at in same_name {
+            if let LogFile::Log(id) = self.files[at] {
+                found.add(id, NameMatch::Other);
+            }
+        }
+        let names = LooseName::of_zip(zip);
+        let loose = names.iter().filter_map(|name| self.by_name.get(name));
+        found.loose = loose.cloned().collect();
+        found
+    }
 }
 
 /// What a zip holds besides evidence.
@@ -894,11 +959,10 @@ enum Fate {
     Unmatched,
     /// This zip lies beside the log but was not checked.
     Beside(String),
-    /// The log matches this zip by name, but another one was chosen. `has_log`
-    /// tells whether that was of use.
+    /// The log matches this zip by name, but another one was chosen.
     NotUsed {
         zip: String,
-        has_log: bool,
+        why: NotUsed,
     },
     /// The log has the hash of this zip, which has another log.
     HashMatches(String),
@@ -963,22 +1027,46 @@ fn each_zip<'a>(items: &'a [Checked], visit: &mut impl FnMut(&'a CheckedZip)) {
     }
 }
 
+/// The logs that state each hash.
+#[derive(Default)]
+struct LogHashes {
+    /// The first log with each hash.
+    first: HashMap<String, LogId>,
+    /// For each log, the first one with the same hash.
+    same: Vec<Option<LogId>>,
+}
+
+impl LogHashes {
+    fn of(logs: &[SeparateLog]) -> Self {
+        let mut hashes = Self::default();
+        for (id, log) in logs.iter().enumerate() {
+            let first = log
+                .hash()
+                .map(|hash| *hashes.first.entry(hash).or_insert(id));
+            hashes.same.push(first);
+        }
+        hashes
+    }
+}
+
 /// Chooses the log of each zip: one with its hash, or else the one with its name.
-/// Of several with its hash, one with its name comes first. `by_hash` gives a log
-/// for each hash.
-fn choose_logs(items: &mut [Checked], logs: &[SeparateLog], by_hash: &HashMap<String, LogId>) {
+/// Of several with its hash, one with its name comes first.
+fn choose_logs(items: &mut [Checked], hashes: &LogHashes) {
     for item in items {
         let Checked::Zip(zip) = item else {
             continue;
         };
-        let with_hash = zip.hash().and_then(|hash| {
+        let first = zip.hash().and_then(|hash| hashes.first.get(hash).copied());
+        let with_hash = first.map(|first| {
+            let has_hash = |id: &LogId| hashes.same[*id] == Some(first);
             let mut named = zip.by_name.logs.iter().map(|(id, _)| *id);
-            named
-                .find(|id| logs[*id].hash().as_ref() == Some(hash))
-                .or_else(|| by_hash.get(hash).copied())
+            // The first of each list, and of those the one that was read first.
+            let loose = zip.by_name.loose.iter();
+            let loose = loose.filter_map(|ids| ids.iter().copied().find(has_hash));
+            named.find(has_hash).or(loose.min()).unwrap_or(first)
         });
         zip.log = with_hash.or(zip.by_name.best());
-        choose_logs(&mut zip.inside.children, logs, by_hash);
+        choose_logs(&mut zip.inside.children, hashes);
     }
 }
 
@@ -1007,13 +1095,7 @@ impl Run<'_> {
     /// name, or else `only_log`, the only log if the user named just one zip and
     /// one log. Then settles what becomes of the logs that no zip has.
     fn pair(&mut self, items: &mut Vec<Checked>, only_log: Option<LogId>) {
-        let mut by_hash = HashMap::new();
-        for (id, log) in self.logs.iter().enumerate() {
-            if let Some(hash) = log.hash() {
-                by_hash.entry(hash).or_insert(id);
-            }
-        }
-        choose_logs(items, &self.logs, &by_hash);
+        choose_logs(items, &LogHashes::of(&self.logs));
 
         let mut used = HashSet::new();
         each_zip(items, &mut |zip| used.extend(zip.log));
@@ -1036,12 +1118,14 @@ impl Run<'_> {
     fn fates(&self, items: &[Checked], used: &HashSet<LogId>) -> HashMap<LogId, (Fate, bool)> {
         let mut zips = HashMap::new();
         let mut named = Vec::new();
+        let mut loose = Vec::new();
         each_zip(items, &mut |zip| {
             if let Some(hash) = zip.hash() {
                 zips.entry(hash.clone()).or_insert(&zip.place);
             }
             let logs = zip.by_name.logs.iter();
             named.extend(logs.map(|(id, name_match)| (*name_match, *id, zip)));
+            loose.extend(zip.by_name.loose.iter().map(|ids| (ids, zip)));
         });
         // The closest match of each log gives the reason.
         named.sort_by_key(|(name_match, id, _)| (*name_match, *id));
@@ -1053,19 +1137,23 @@ impl Run<'_> {
             }
         }
         for (name_match, id, zip) in named {
-            let place = zip.place.clone();
             // Only a log with the right hash takes the place of the best match.
             let fate = if name_match == NameMatch::Best && self.logs[id].hash().is_some() {
-                (Fate::OtherRun(place), false)
+                (Fate::OtherRun(zip.place.clone()), false)
             } else {
-                let has_log = zip.log.is_some();
-                let fate = Fate::NotUsed {
-                    zip: place,
-                    has_log,
-                };
-                (fate, has_log && name_match != NameMatch::Loose)
+                (zip.not_used(), zip.log.is_some())
             };
             fates.entry(id).or_insert(fate);
+        }
+        // Zips can share a list. The first one gives the reason for all in it.
+        let mut seen = HashSet::new();
+        for (ids, zip) in loose {
+            if seen.insert(Rc::as_ptr(ids)) {
+                for id in ids.iter() {
+                    let fate = || (zip.not_used(), false);
+                    fates.entry(*id).or_insert_with(fate);
+                }
+            }
         }
         fates.retain(|id, _| !used.contains(id));
         fates
@@ -1098,8 +1186,8 @@ impl Run<'_> {
                         Fate::HashMatches(zip) => {
                             format!("its hash matches `{zip}`, which was checked with another log")
                         }
-                        Fate::NotUsed { zip, .. } => {
-                            format!("not used for `{zip}`, which was checked with another log")
+                        Fate::NotUsed { zip, why } => {
+                            format!("not used for `{zip}`{}", why.text())
                         }
                         _ => return true,
                     };
@@ -1276,7 +1364,7 @@ impl Run<'_> {
             .collect();
 
         // The logs by folder, each with its name.
-        let mut logs: HashMap<&str, (Vec<String>, Vec<LogFile>)> = HashMap::new();
+        let mut logs: BTreeMap<&str, BundleLogs> = BTreeMap::new();
         let mut children = Vec::new();
         for member in &members {
             if !has_extension(member.path, "log") {
@@ -1289,26 +1377,44 @@ impl Run<'_> {
             if let LogFile::Log(id) = file {
                 children.push((member.path, Checked::Log(id, Fate::Unmatched)));
             }
-            let is_useless = |file: &LogFile| matches!(file, LogFile::Other | LogFile::Empty);
-            let (names, files) = logs.entry(folder).or_default();
-            let mut same_name = names.iter().zip(&*files).filter(|(n, _)| *n == name);
-            if !is_useless(&file) && same_name.any(|(_, file)| !is_useless(file)) {
+            let logs = logs.entry(folder).or_default();
+            let mut same_name = logs
+                .names
+                .iter()
+                .zip(&logs.files)
+                .filter(|(n, _)| *n == name);
+            if file.useless().is_none() && same_name.any(|(_, file)| file.useless().is_none()) {
                 self.error(
                     &place,
                     "the zip holds several logs with this same name; make sure that you have the right one",
                 );
             }
-            names.push(name.to_string());
-            files.push(file);
+            if let Some(reason) = file.useless() {
+                let line = format!("{place}: {reason}");
+                logs.useless.push((logs.files.len(), line));
+            }
+            logs.names.push(name.to_string());
+            logs.files.push(file);
         }
+        logs.values_mut().for_each(BundleLogs::index);
 
         for zip in zips {
             let (folder, name) = zip.split();
-            let log = logs.get(folder);
-            let log = log.map(|(names, files)| name_matches(name, names, files));
+            let log = logs.get_mut(folder).map(|logs| logs.matches(name));
             let log = log.unwrap_or_default();
             let child = self.check_member(contents, zip, place, log, depth + 1);
             children.push((zip.path, child));
+        }
+        // A zip without anything to check has logs of other programs.
+        if !children.is_empty() {
+            for logs in logs.values() {
+                let untold = logs
+                    .useless
+                    .iter()
+                    .filter(|(at, _)| !logs.told.contains(at));
+                // Even if another log has the same line: every log has one.
+                self.skipped.extend(untold.map(|(_, line)| line.clone()));
+            }
         }
         children.sort_by_key(|(path, _)| *path);
         for folder in &captures {
@@ -1447,10 +1553,7 @@ fn lone_log(log: &SeparateLog, fate: &Fate, left: Left) -> CaptureReport {
         },
         Fate::Unmatched => ZipOfLog::Missing,
         Fate::Beside(_) => ZipOfLog::Beside(&name),
-        Fate::NotUsed { has_log, .. } => ZipOfLog::NotUsed {
-            zip: &name,
-            has_log: *has_log,
-        },
+        Fate::NotUsed { why, .. } => ZipOfLog::NotUsed(&name, *why),
         Fate::HashMatches(_) => ZipOfLog::HashMatches(&name),
         Fate::OtherRun(_) => ZipOfLog::OtherRun(&name),
     };
@@ -1477,6 +1580,17 @@ impl CheckedZip {
 
     fn hash(&self) -> Option<&String> {
         self.zip.as_ref().ok()?.sha256.as_ref()
+    }
+
+    /// The fate of a log that matches this zip by name, but was not chosen.
+    fn not_used(&self) -> Fate {
+        let why = match (&self.zip, self.log) {
+            (_, None) => NotUsed::CloserName,
+            (Ok(_), Some(_)) => NotUsed::ZipChecked,
+            (Err(_), Some(_)) => NotUsed::ZipNotChecked,
+        };
+        let zip = self.place.clone();
+        Fate::NotUsed { zip, why }
     }
 
     /// Whether this only holds captures. It has no log of its own then.

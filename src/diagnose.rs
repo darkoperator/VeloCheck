@@ -430,6 +430,28 @@ fn stated_cause(problem: Problem) -> (String, Vec<String>) {
     (conclusion, problem.actions)
 }
 
+/// Why a log was not used for a zip that it matches by name.
+#[derive(Clone, Copy)]
+pub(crate) enum NotUsed {
+    /// The zip was checked with another log.
+    ZipChecked,
+    /// Another log was chosen, but the zip could not be checked.
+    ZipNotChecked,
+    /// The file with the closest name is no use as a log.
+    CloserName,
+}
+
+impl NotUsed {
+    /// Follows the name of the zip.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::ZipChecked => ", which was checked with another log",
+            Self::ZipNotChecked => ": another log was chosen for it",
+            Self::CloserName => ", because another file has a closer name",
+        }
+    }
+}
+
 /// What is known about the zip of a log that was checked without one.
 pub(crate) enum ZipOfLog<'a> {
     Missing,
@@ -443,12 +465,8 @@ pub(crate) enum ZipOfLog<'a> {
         one: bool,
         hashes: Hashes,
     },
-    /// The log matches this zip by name, but another file was chosen. `has_log`
-    /// tells whether that was of use as a log.
-    NotUsed {
-        zip: &'a str,
-        has_log: bool,
-    },
+    /// The log matches this zip by name, but another file was chosen.
+    NotUsed(&'a str, NotUsed),
     /// The log has the hash of this zip, which has another log.
     HashMatches(&'a str),
     /// The log has the name of this zip, but another log has the zip's hash.
@@ -475,13 +493,12 @@ pub(crate) fn without_zip(log: Option<&LogReport>, zip: ZipOfLog) -> Diagnosis {
             };
             (conclusion, GET_ITS_ZIP.to_string())
         }
-        ZipOfLog::NotUsed { zip, has_log: true } => (
-            format!("This log was not used for `{zip}`, which was checked with another log."),
-            REVIEW_LOG.to_string(),
-        ),
-        ZipOfLog::NotUsed { zip, .. } => (
-            format!("This log was not used for `{zip}`, because another file has a closer name."),
-            SAME_NAME.to_string(),
+        ZipOfLog::NotUsed(zip, why) => (
+            format!("This log was not used for `{zip}`{}.", why.text()),
+            match why {
+                NotUsed::CloserName => SAME_NAME.to_string(),
+                _ => REVIEW_LOG.to_string(),
+            },
         ),
         ZipOfLog::HashMatches(zip) => (
             format!("Its hash matches `{zip}`, which was checked with another log."),

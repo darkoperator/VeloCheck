@@ -111,6 +111,12 @@ or a skipped line with the reason. Skipping needs a log that adds nothing: it
 finished, has no finding above Info, and either has a checked zip's hash, or has
 a zip's name and lost to another log. A log that lost to one with the right hash
 is only called "from another run" if it states another hash.
+A log with the zip's name that lost only says that the zip was "checked with
+another log" if the zip was checked.
+
+A `.log` file that is empty or not a Velociraptor log is an error if the user
+named it. In a bundle with something to check, it is listed as skipped, unless a
+zip already reports it as its own log.
 
 If there is no external log, use the one inside the zip. A log on its own is
 still analyzed, and the missing zip is noted. If zips and logs are both left

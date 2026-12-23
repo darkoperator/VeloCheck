@@ -529,91 +529,386 @@ fn log_variants(zip: &[u8], id: &str) -> Vec<(Vec<u8>, bool)> {
     ]
 }
 
-fn note_logs(captures: &[CaptureReport], ids: &mut Vec<String>) {
+/// Notes the ids of the logs in the results, and all conclusions.
+fn note_results(captures: &[CaptureReport], ids: &mut Vec<String>, conclusions: &mut Vec<String>) {
     for capture in captures {
         let log = capture.log.as_ref();
         ids.extend(log.and_then(|log| log.output_prefix.clone()));
-        note_logs(&capture.children, ids);
+        conclusions.push(capture.diagnosis.conclusion.clone());
+        note_results(&capture.children, ids, conclusions);
     }
+}
+
+/// A log in a run: where it is, its id in `log_variants`, whether it must be
+/// seen, and whether it is a log at all.
+struct PlacedLog {
+    place: String,
+    id: &'static str,
+    matters: bool,
+    is_log: bool,
+}
+
+fn assert_accounted_for(report: &RunReport, logs: &[PlacedLog], context: &str) {
+    let context = || format!("{context} {report:#?}");
+    let (mut ids, mut conclusions) = (Vec::new(), Vec::new());
+    note_results(&report.captures, &mut ids, &mut conclusions);
+    let lines = |lines: &[String], place: &str, reasons: &[&str]| {
+        let lines = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(place)?.strip_prefix(": "));
+        let has_reason = |line: &&str| reasons.iter().any(|reason| line.starts_with(reason));
+        lines.filter(has_reason).count()
+    };
+    for PlacedLog { place, .. } in logs {
+        // Logs in one bundle can have the same place.
+        let here = || logs.iter().filter(|log| log.place == *place);
+        let missing = here().filter(|log| log.is_log && !ids.iter().any(|id| id == log.id));
+        assert!(missing.clone().all(|log| !log.matters), "{}", context());
+        let reasons = ["not used for `", "its hash matches `"];
+        let listed = lines(&report.skipped, place, &reasons);
+        assert_eq!(missing.count(), listed, "{place} {}", context());
+
+        let useless = here().filter(|log| !log.is_log).count();
+        let reasons = ["this log is empty", "this is not a Velociraptor log"];
+        let name = Path::new(place).file_name().unwrap().to_str().unwrap();
+        let told = format!("Its log `{name}` is ");
+        let told = conclusions
+            .iter()
+            .filter(|text| text.contains(&told))
+            .count();
+        let listed =
+            lines(&report.skipped, place, &reasons) + lines(&report.errors, place, &reasons);
+        assert!(told + listed >= useless, "{place} {}", context());
+    }
+    let passes =
+        report.errors.is_empty() && report.captures.iter().all(|c| c.diagnosis.verdict == Pass);
+    assert!(
+        !passes || logs.iter().all(|log| !log.matters),
+        "{}",
+        context()
+    );
 }
 
 /// Every log that is read ends up with a zip, as a result of its own, or as
 /// skipped with a reason, and what must be seen is neither skipped nor passed.
 #[test]
 fn every_log_is_accounted_for() {
-    let zip = stored_zip(CAPTURE);
-    let other_zip = deflated_zip(CAPTURE);
-    let extra_zips: [&[(&str, &[u8])]; 3] = [&[], &[("Z.zip", &zip)], &[("Z.zip", &other_zip)]];
-    let name_pairs = [
-        ("C.log", "D.log"),
-        ("C.log", "C.zip.log"),
-        ("D.log", "E.log"),
-        ("Z.log", "C (1).log"),
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum State {
+        Good,
+        Damaged,
+        /// Compressed in a bundle, so it is not checked.
+        Compressed,
+    }
+    const NAMES: [[&str; 3]; 5] = [
+        ["C.log", "D.log", "C.zip.log"],
+        ["C.log", "C.zip.log", "C (1).log"],
+        ["D.log", "E.log", "C.log"],
+        ["Z.log", "C (1).log", "C (2).log"],
+        ["C (1).log", "Z.zip.log", "x.log"],
     ];
-    let mut runs = 0;
-    for (first, first_matters) in log_variants(&zip, "first") {
-        for (second, second_matters) in log_variants(&zip, "second") {
-            for (names, extra) in name_pairs
+    const VARIANTS: usize = 9;
+    let good = stored_zip(CAPTURE);
+    let mut damaged = good.clone();
+    let at = position(&damaged, b"quick brown");
+    damaged[at] ^= 1;
+    let other = deflated_zip(CAPTURE);
+
+    let check_state = |state: State| {
+        let zip = if state == State::Damaged {
+            &damaged
+        } else {
+            &good
+        };
+        let method = if state == State::Compressed {
+            Deflated
+        } else {
+            Stored
+        };
+        let variants = ["first", "second", "third"].map(|id| {
+            let mut variants: Vec<_> = log_variants(zip, id)
+                .into_iter()
+                .map(|(data, matters)| (data, matters, true))
+                .collect();
+            variants.push((Vec::new(), false, false));
+            variants.push((b"something else\n".to_vec(), false, false));
+            assert_eq!(variants.len(), VARIANTS);
+            variants
+        });
+        let mut runs = 0;
+        for case in 0..VARIANTS * VARIANTS * NAMES.len() {
+            let (a, rest) = (case % VARIANTS, case / VARIANTS);
+            let (b, names) = (rest % VARIANTS, NAMES[rest / VARIANTS]);
+            // The rest varies along, so that every pair of values occurs.
+            let quick = (a + b + case / 81) % 4 == 0;
+            let third = (a * 2 + b * 5 + case / 81) % (VARIANTS + 1);
+            let extra = [None, Some(zip), Some(&other)][(a + b * 2 + case / 81) % 3];
+
+            let ids = ["first", "second", "third"];
+            let chosen: Vec<_> = [a, b, third]
+                .into_iter()
+                .enumerate()
+                .filter(|(_, variant)| *variant < VARIANTS)
+                .map(|(at, variant)| (names[at], ids[at], &variants[at][variant]))
+                .collect();
+            let placed = |places: &[String]| -> Vec<PlacedLog> {
+                let logs = chosen.iter().zip(places);
+                logs.map(|((_, id, (_, matters, is_log)), place)| PlacedLog {
+                    place: place.clone(),
+                    id,
+                    matters: *matters,
+                    is_log: *is_log,
+                })
+                .collect()
+            };
+            let context = format!("{state:?} quick {quick} {names:?} {a} {b} {third}");
+            let zips = || {
+                let extra = extra.map(|zip| ("Z.zip", &**zip, Stored));
+                [("C.zip", &**zip, method)].into_iter().chain(extra)
+            };
+            let dir = tempfile::tempdir().unwrap();
+
+            // On disk nothing is compressed.
+            if state != State::Compressed {
+                let folder = dir.path().join("folder");
+                fs::create_dir(&folder).unwrap();
+                let files = zips().map(|(name, data, _)| (name, data));
+                let logs = chosen.iter().map(|(name, _, (data, ..))| (*name, &**data));
+                let paths: Vec<_> = files
+                    .chain(logs)
+                    .map(|(name, data)| write_file(&folder, name, data))
+                    .collect();
+                let zip_count = zips().count();
+                let places: Vec<_> = paths[zip_count..]
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                let mut logs = placed(&places);
+                let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+                let report = check_with(&paths, quick);
+                assert_accounted_for(&report, &logs, &format!("named {context}"));
+                let has_useless = logs.iter().any(|log| !log.is_log);
+                assert_eq!(
+                    has_useless,
+                    !report.errors.is_empty(),
+                    "{context} {report:#?}"
+                );
+                // Other programs' logs are ignored in a folder.
+                logs.retain(|log| log.is_log);
+                let report = check_with(&[&folder], quick);
+                assert_accounted_for(&report, &logs, &format!("folder {context}"));
+                runs += 2;
+            }
+
+            let with = |logs: &[(&str, &[u8])]| {
+                let logs = logs.iter().map(|(name, data)| (*name, *data, Stored));
+                bundle(&zips().chain(logs).collect::<Vec<_>>())
+            };
+            let logs: Vec<_> = chosen
                 .iter()
-                .flat_map(|names| extra_zips.iter().map(move |extra| (names, extra)))
-            {
-                let with = |logs: &[(&'static str, &[u8])]| -> Vec<u8> {
-                    let mut files = vec![("C.zip", &*zip)];
-                    files.extend_from_slice(extra);
-                    files.extend(logs.iter().copied());
-                    stored_zip(&files)
-                };
-                let dir = tempfile::tempdir().unwrap();
-                write_file(dir.path(), "C.zip", &zip);
-                for (name, data) in *extra {
-                    write_file(dir.path(), name, data);
-                }
-                let paths = [(names.0, &first), (names.1, &second)]
-                    .map(|(name, data)| write_file(dir.path(), name, data));
-                let all = dir.path().join("C.zip");
-                let named = check(&[&all, &paths[0], &paths[1]]);
-                let folder = check(&[dir.path()]);
+                .map(|(name, _, (data, ..))| (*name, &**data))
+                .collect();
+            // In the other layouts all logs have the name of the first.
+            let each: Vec<_> = logs
+                .iter()
+                .map(|(_, data)| with(&[(names[0], *data)]))
+                .collect();
+            let in_zips = |names: [&str; 3]| {
+                let zips = names.iter().zip(&each).map(|(name, zip)| (*name, &**zip));
+                stored_zip(&zips.collect::<Vec<_>>())
+            };
+            let slashes = in_zips(["a/b/in.zip", "a\\b/in.zip", "a/b\\in.zip"]);
+            let mut repeated = in_zips(["in.zip", "iN.zip", "In.zip"]);
+            common::replace(&mut repeated, b"iN.zip", b"in.zip");
+            common::replace(&mut repeated, b"In.zip", b"in.zip");
+            let mut nested = vec![("in.zip", &*each[0])];
+            let inner_names = ["", "in.zip/C.log", "in.zip/D.log"];
+            nested.extend(
+                logs.iter()
+                    .zip(inner_names)
+                    .skip(1)
+                    .map(|((_, data), name)| (name, *data)),
+            );
+            let renamed: Vec<_> = logs
+                .iter()
+                .zip(["C.log", "c.log", "C.loG"])
+                .map(|((_, data), name)| (name, *data))
+                .collect();
+            let mut same_name = with(&renamed);
+            common::replace(&mut same_name, b"c.log", b"C.log");
+            common::replace(&mut same_name, b"C.loG", b"C.log");
 
-                let both = with(&[(names.0, &first), (names.1, &second)]);
-                let (one, two) = (with(&[(names.0, &first)]), with(&[(names.0, &second)]));
-                let slashes = stored_zip(&[("a/in.zip", &one), ("a\\in.zip", &two)]);
-                let mut repeated = stored_zip(&[("in.zip", &one), ("iN.zip", &two)]);
-                common::replace(&mut repeated, b"iN.zip", b"in.zip");
-                let nested = stored_zip(&[("in.zip", &one), ("in.zip/C.log", &second)]);
-                let bundles = tempfile::tempdir().unwrap();
-                let in_bundle =
-                    |data: &[u8]| check(&[&write_file(bundles.path(), "all.zip", data)]);
-
-                for (layout, report) in [
-                    ("named", named),
-                    ("folder", folder),
-                    ("bundle", in_bundle(&both)),
-                    ("slashes", in_bundle(&slashes)),
-                    ("repeated", in_bundle(&repeated)),
-                    ("nested", in_bundle(&nested)),
-                ] {
-                    runs += 1;
-                    let mut ids = Vec::new();
-                    note_logs(&report.captures, &mut ids);
-                    let logs = [("first", first_matters), ("second", second_matters)];
-                    let missing: Vec<_> = logs
-                        .iter()
-                        .filter(|(id, _)| !ids.iter().any(|found| found == id))
-                        .collect();
-                    let reasons = ["not used for `", "its hash matches `"];
-                    let skipped = report.skipped.iter();
-                    let skipped = skipped.filter(|s| reasons.iter().any(|r| s.contains(r)));
-                    let context = format!("{layout} {names:?} {report:#?}");
-                    assert_eq!(missing.len(), skipped.count(), "{context}");
-                    assert!(missing.iter().all(|(_, matters)| !matters), "{context}");
-                    let passes = report.errors.is_empty()
-                        && report.captures.iter().all(|c| c.diagnosis.verdict == Pass);
-                    assert!(!passes || !(first_matters || second_matters), "{context}");
+            let first = names[0];
+            let layouts = [
+                ("bundle", with(&logs), names.map(str::to_string)),
+                (
+                    "slashes",
+                    slashes,
+                    [(); 3].map(|()| format!("a/b/in.zip/{first}")),
+                ),
+                (
+                    "repeated",
+                    repeated,
+                    [(); 3].map(|()| format!("in.zip/{first}")),
+                ),
+                (
+                    "nested",
+                    stored_zip(&nested),
+                    [
+                        format!("in.zip/{first}"),
+                        inner_names[1].into(),
+                        inner_names[2].into(),
+                    ],
+                ),
+                (
+                    "same name",
+                    same_name,
+                    [(); 3].map(|()| "C.log".to_string()),
+                ),
+            ];
+            for (layout, data, places) in layouts {
+                let path = write_file(dir.path(), "all.zip", &data);
+                let places = places.map(|place| format!("{}/{place}", path.display()));
+                let report = check_with(&[&path], quick);
+                let context = format!("{layout} {context}");
+                assert_accounted_for(&report, &placed(&places), &context);
+                if state == State::Compressed {
+                    let (mut ids, mut texts) = (Vec::new(), report.skipped.clone());
+                    note_results(&report.captures, &mut ids, &mut texts);
+                    let claim = "C.zip`, which was checked";
+                    assert!(
+                        !texts.iter().any(|text| text.contains(claim)),
+                        "{context} {report:#?}"
+                    );
                 }
+                runs += 1;
             }
         }
+        runs
+    };
+    let check_state = &check_state;
+    let runs: usize = std::thread::scope(|scope| {
+        let states = [State::Good, State::Damaged, State::Compressed];
+        let threads = states.map(|state| scope.spawn(move || check_state(state)));
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum()
+    });
+    assert_eq!(runs, 9 * 9 * 5 * (7 + 7 + 5));
+}
+
+const NOT_USED_UNCHECKED: &str = "C.zip`: another log was chosen for it";
+
+#[test]
+fn unused_log_of_a_compressed_zip_does_not_say_that_the_zip_was_checked() {
+    let good = stored_zip(CAPTURE);
+    let log = log_for(&good);
+    let dir = tempfile::tempdir().unwrap();
+    let check_logs = |logs: [(&str, &[u8]); 2]| {
+        let mut all = vec![("C.zip", &*good, Deflated)];
+        all.extend(logs.map(|(name, data)| (name, data, Stored)));
+        let mut all = bundle(&all);
+        common::replace(&mut all, b"c.log", b"C.log");
+        check(&[&write_file(dir.path(), "all.zip", &all)])
+    };
+    let report = check_logs([("C.log", &log), ("C.zip.log", &log)]);
+    let unused = &report.captures[0].children[1];
+    assert_eq!(unused.name, "C.zip.log");
+    let conclusion = &unused.diagnosis.conclusion;
+    assert!(conclusion.contains(NOT_USED_UNCHECKED), "{conclusion}");
+
+    let report = check_logs([("c.log", &log), ("C.log", &log)]);
+    let skipped = only_line(&report.skipped);
+    assert!(skipped.ends_with(NOT_USED_UNCHECKED), "{skipped}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unused_log_of_an_unreadable_zip_does_not_say_that_the_zip_was_checked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip = write_file(dir.path(), "C.zip", &stored_zip(CAPTURE));
+    let log = log_for(b"zip");
+    write_file(dir.path(), "C.log", &log);
+    write_file(dir.path(), "C.zip.log", &log);
+    fs::set_permissions(&zip, fs::Permissions::from_mode(0o000)).unwrap();
+    // Given a folder, a file whose type cannot be read is only an error.
+    let report = check(&[
+        &zip,
+        &dir.path().join("C.log"),
+        &dir.path().join("C.zip.log"),
+    ]);
+    let unused = report
+        .captures
+        .iter()
+        .find(|c| c.name.ends_with("C.zip.log"));
+    let conclusion = &unused.unwrap().diagnosis.conclusion;
+    assert!(conclusion.contains(NOT_USED_UNCHECKED), "{conclusion}");
+}
+
+#[test]
+fn useless_logs_in_a_bundle_are_listed_with_the_reason() {
+    let good = stored_zip(CAPTURE);
+    let log = log_for(&good);
+    for (data, reason) in [
+        (&b""[..], "this log is empty"),
+        (b"something else\n", "this is not a Velociraptor log"),
+    ] {
+        for name in ["C.zip.log", "x.log", "sub/C.log"] {
+            let report = check_bundle(&[("C.zip", &good), ("C.log", &log), (name, data)]);
+            assert_eq!(only(&report).diagnosis.verdict, Pass);
+            let skipped = only_line(&report.skipped);
+            assert!(
+                skipped.ends_with(&format!("all.zip/{name}: {reason}")),
+                "{skipped}"
+            );
+        }
+        // The zip itself tells about the closest one.
+        let report = check_bundle(&[("C.zip", &good), ("C.log", data)]);
+        assert_eq!(only(&report).diagnosis.verdict, Warn);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     }
-    assert_eq!(runs, 7 * 7 * 4 * 3 * 6);
+}
+
+#[cfg(unix)]
+#[test]
+fn named_useless_log_beside_another_name_of_a_zip_is_an_error() {
+    for (data, reason) in [
+        (&b""[..], "this log is empty"),
+        (b"something else\n", "this is not a Velociraptor log"),
+    ] {
+        let (other, dir, good) = linked_zip();
+        let link = dir.path().join("C.zip");
+        let best = write_file(dir.path(), "C.log", &log_for(&good));
+        let useless = write_file(other.path(), "D.log", data);
+        let report = check(&[&link, &best, &useless]);
+        assert_eq!(verdicts(&report.captures)[0].1, Pass);
+        let error = only_line(&report.errors);
+        assert!(error.ends_with(&format!("D.log: {reason}")), "{error}");
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    }
+}
+
+#[test]
+fn many_copies_of_one_download_are_paired_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = Vec::new();
+    for i in 0..600 {
+        let zip = stored_zip(&[("a.txt", format!("copy {i}").as_bytes())]);
+        entries.push((format!("C ({i}).log"), log_for(&zip)));
+        entries.push((format!("C ({i}).zip"), zip));
+    }
+    for (name, data) in &entries {
+        write_file(dir.path(), name, data);
+    }
+    let start = std::time::Instant::now();
+    let report = check(&[dir.path()]);
+    assert_eq!(report.captures.len(), 600);
+    assert!(report.captures.iter().all(|c| c.log.is_some()));
+    // It took over 20 seconds when each zip was compared with every pair.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]
