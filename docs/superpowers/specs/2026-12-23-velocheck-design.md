@@ -94,19 +94,23 @@ Three formats:
 - JSON lines with `level`, `msg`, `time` (older collectors)
 - `log.json` inside the zip
 
-A log is paired with a zip by file name in the same folder, ignoring browser
-suffixes like ` (1)`. After that, a zip without a log gets one whose `Container
-hash` equals its SHA-256. A same-named log keeps its place unless it states
-another hash and some log in the run has the right one: that log wins, and the
-same-named one is reported as from another run. Copies of a zip can share a log.
-The same rules hold inside bundles. Last, if the user named exactly one zip and
-one log and nothing else, they are a pair, unless the zip is a bundle that holds
-captures. No file is read twice for this.
+Each zip gets the first of these logs:
 
-A log that has the hash of a zip checked with another log is only listed as
-skipped if it adds nothing: it finished, and has no finding above Info.
-Otherwise it is its own result, at least a warning. A log that the user named is
-never dropped silently.
+1. One whose `Container hash` equals the zip's SHA-256, whatever its name or
+   folder. If several do, one with the zip's name.
+2. The one with the closest file name in the same folder, ignoring browser
+   suffixes like ` (1)`.
+3. The only log, if the user named exactly one zip and one log and nothing else.
+   A bundle that only holds captures has no log of its own, so it gets none.
+
+The same rules hold inside bundles. Copies of a zip can share a log. No file is
+read twice for this.
+
+Every log that was read is a zip's log, a result of its own (at least a warning),
+or a skipped line with the reason. Skipping needs a log that adds nothing: it
+finished, has no finding above Info, and either has a checked zip's hash, or has
+a zip's name and lost to another log. A log that lost to one with the right hash
+is only called "from another run" if it states another hash.
 
 If there is no external log, use the one inside the zip. A log on its own is
 still analyzed, and the missing zip is noted. If zips and logs are both left

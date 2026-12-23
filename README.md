@@ -12,13 +12,13 @@ It checks:
 
 A log is matched to its zip in this order:
 
-1. By file name, in the same folder: `C.log` or `C.zip.log` for `C.zip`. Browser suffixes such as ` (1)` are ignored.
-2. By hash, whatever the names and folders: the log's `Container hash` is the zip's SHA-256. Such a log also replaces a
-   same-named log that states another hash, which is then reported as from another run. `--quick` cannot do this.
+1. By hash, whatever the names and folders: the log's `Container hash` is the zip's SHA-256. `--quick` cannot do this.
+2. By file name, in the same folder: `C.log` or `C.zip.log` for `C.zip`. Browser suffixes such as ` (1)` are ignored, and
+   the closest name wins.
 3. If you name exactly one zip and one log and nothing else, they are taken as a pair.
 
-If several logs have a zip's hash, one is used. The others get their own result if they show an unfinished collection or
-any warning; if not, they are listed as `SKIPPED`.
+Every log that was read is accounted for. One that has a zip's hash or name but was not used gets its own result if it
+shows an unfinished collection, a warning, or another run. If it adds nothing, it is listed as `SKIPPED` with the reason.
 
 If a zip and a log are still left over, both say that no match was found: give them the same name in one folder. A zip
 without a log is checked with the `log.json` inside it.
