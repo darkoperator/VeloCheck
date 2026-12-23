@@ -21,7 +21,10 @@ const LOG_BUFFER: usize = 1 << 20;
 const CAPTURE_MARKER: &str = "collection_context.json";
 const HOLDS_EXTRACTED: &str = "holds an extracted capture whose log was not checked.";
 const GET_ORIGINAL: &str = "Ask for the original capture zip and its `.log`. Copies of an extracted capture cannot be checked against the collector's hash.";
-const EXTRACTED: &str = "an already extracted capture; the files in it were not checked";
+/// The subfolders of a capture that hold what was collected.
+const EVIDENCE_FOLDERS: [&str; 2] = ["uploads", "results"];
+const EVIDENCE: &str = "evidence of an extracted capture; the files in it were not checked";
+const SYMLINK: &str = "a symbolic link; name it to check its target";
 
 pub struct Options {
     /// Check only the structure of each zip.
@@ -52,7 +55,9 @@ pub struct RunReport {
 }
 
 /// Checks the given zips and logs, and those found in the given folders.
-/// `progress` receives the number of bytes hashed since its last call.
+/// `progress` receives the number of bytes hashed since its last call. A zip in
+/// a bundle is hashed both as part of the bundle and by itself, so the total can
+/// exceed the size of the inputs.
 pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) -> RunReport {
     let mut run = Run {
         quick: opts.quick,
@@ -60,12 +65,13 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
         errors: Vec::new(),
         skipped: Vec::new(),
     };
-    let (zips, logs): (Vec<_>, Vec<_>) = Search::new(&mut run)
-        .find(inputs)
-        .into_iter()
-        .partition(|file| file.kind == Kind::Zip);
+    let (files, named) = Search::new(&mut run).find(inputs);
+    let (zips, logs): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| file.kind == Kind::Zip);
 
-    let mut disk_logs = DiskLogs::default();
+    let mut disk_logs = DiskLogs {
+        named,
+        ..DiskLogs::default()
+    };
     let mut captures = Vec::new();
     for zip in zips {
         let log = disk_logs.beside(&zip, &mut run);
@@ -83,11 +89,7 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
         let name = file.path.display().to_string();
         match disk_logs.read(&file.path, &file.real, &mut run) {
             LogFile::Log(log) => {
-                // In a folder search, a zip beside the log was found as well.
-                let zip = file
-                    .named
-                    .then(|| disk_logs.zip_beside(&file, &mut run))
-                    .flatten();
+                let zip = disk_logs.zip_beside(&file, &mut run);
                 captures.push((file.path, lone_log(name, *log, zip.as_deref())));
             }
             LogFile::Other if file.named => {
@@ -140,6 +142,8 @@ struct Search<'r, 'p> {
     files: HashMap<PathBuf, FoundFile>,
     /// Folders already searched or skipped, without symlinks.
     folders: HashSet<PathBuf>,
+    /// The files that the user named, as `entry_path` gives them.
+    named: HashSet<PathBuf>,
 }
 
 impl<'r, 'p> Search<'r, 'p> {
@@ -148,11 +152,12 @@ impl<'r, 'p> Search<'r, 'p> {
             run,
             files: HashMap::new(),
             folders: HashSet::new(),
+            named: HashSet::new(),
         }
     }
 
-    /// Gives every file once, sorted by path.
-    fn find(mut self, inputs: &[PathBuf]) -> Vec<FoundFile> {
+    /// Gives every file once, sorted by path, and `named`.
+    fn find(mut self, inputs: &[PathBuf]) -> (Vec<FoundFile>, HashSet<PathBuf>) {
         for input in inputs {
             let added = match fs::metadata(input) {
                 Ok(metadata) if metadata.is_dir() => {
@@ -171,20 +176,26 @@ impl<'r, 'p> Search<'r, 'p> {
         }
         let mut files: Vec<_> = self.files.into_values().collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        files
+        (files, self.named)
     }
 
     fn add(&mut self, path: &Path, kind: Kind, named: bool) -> io::Result<()> {
         let real = path.canonicalize()?;
-        self.files
-            .entry(real.clone())
-            .or_insert_with(|| FoundFile {
-                path: path.to_path_buf(),
-                real,
-                kind,
-                named,
-            })
-            .named |= named;
+        if named {
+            self.named.insert(entry_path(path)?);
+        }
+        let file = self.files.entry(real.clone()).or_insert_with(|| FoundFile {
+            path: path.to_path_buf(),
+            real,
+            kind,
+            named,
+        });
+        file.named |= named;
+        // A symlink can give a zip the name of a log.
+        if kind == Kind::Zip && file.kind == Kind::Log {
+            file.kind = kind;
+            file.path = path.to_path_buf();
+        }
         Ok(())
     }
 
@@ -208,8 +219,17 @@ impl<'r, 'p> Search<'r, 'p> {
             let is_stub = !is_root && is_macos_stub(&name);
             // The root can be a symlink to a folder.
             if is_root || entry.file_type().is_dir() {
-                if is_stub || !self.enter(path) {
+                let is_evidence = !is_root && is_evidence_folder(path);
+                // If this fails, so does listing the folder, which is reported.
+                let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let is_known = self.folders.contains(&real);
+                if is_evidence && !is_known {
+                    self.run.skip(&path.display().to_string(), EVIDENCE);
+                }
+                if is_stub || is_evidence || is_known {
                     walk.skip_current_dir();
+                } else {
+                    self.folders.insert(real);
                 }
                 continue;
             }
@@ -225,10 +245,7 @@ impl<'r, 'p> Search<'r, 'p> {
             }
             if entry.path_is_symlink() {
                 if kind.is_some() || path.is_dir() {
-                    self.run.skip(
-                        &path.display().to_string(),
-                        "a symbolic link; name it to check its target",
-                    );
+                    self.run.skip(&path.display().to_string(), SYMLINK);
                 }
             } else if let Some(kind) = kind
                 && entry.file_type().is_file()
@@ -238,21 +255,26 @@ impl<'r, 'p> Search<'r, 'p> {
             }
         }
     }
+}
 
-    /// Whether to search this folder.
-    fn enter(&mut self, folder: &Path) -> bool {
-        // If this fails, so does listing the folder, which is then reported.
-        if let Ok(real) = folder.canonicalize()
-            && !self.folders.insert(real)
-        {
-            return false;
-        }
-        let is_extracted = folder.join(CAPTURE_MARKER).exists();
-        if is_extracted {
-            self.run.skip(&folder.display().to_string(), EXTRACTED);
-        }
-        !is_extracted
+/// Whether this folder holds the evidence of an extracted capture.
+fn is_evidence_folder(folder: &Path) -> bool {
+    EVIDENCE_FOLDERS.contains(&file_name(folder).as_str())
+        && folder.with_file_name(CAPTURE_MARKER).exists()
+}
+
+/// The folder that holds `path`.
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
     }
+}
+
+/// The path without symlinks in its folders. The file itself can still be one.
+fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    let folder = folder_of(path).canonicalize()?;
+    Ok(folder.join(path.file_name().unwrap_or_default()))
 }
 
 /// What a file that the user named should be checked as.
@@ -278,11 +300,69 @@ enum LogFile {
     Unreadable,
 }
 
+impl LogFile {
+    fn for_zip(self, name: String) -> ZipLog {
+        match self {
+            Self::Log(report) => ZipLog {
+                report: Some(*report),
+                problem: None,
+            },
+            Self::Other => ZipLog::default(),
+            Self::Unreadable => ZipLog {
+                report: None,
+                problem: Some(LogProblem::Unreadable(name)),
+            },
+        }
+    }
+}
+
 /// The names of the zips and logs in a folder.
 #[derive(Default)]
 struct Names {
     zips: Vec<String>,
+    /// Logs that may be read: not symlinks, unless the user named them.
     logs: Vec<String>,
+    /// The other logs.
+    unfollowed: Vec<String>,
+}
+
+/// The log that belongs to a zip.
+#[derive(Default)]
+struct ZipLog {
+    report: Option<LogReport>,
+    /// Why a log that was found gave no report.
+    problem: Option<LogProblem>,
+}
+
+/// Holds the log's name.
+enum LogProblem {
+    Unreadable(String),
+    NotFollowed(String),
+}
+
+impl LogProblem {
+    /// Makes the diagnosis at least a warning that says what is wrong.
+    fn add_to(&self, diagnosis: &mut Diagnosis) {
+        let (sentence, action) = match self {
+            Self::Unreadable(name) => {
+                let name = clean(name);
+                (
+                    format!(" Its log `{name}` could not be read."),
+                    format!("Get a readable copy of `{name}` and run this check again."),
+                )
+            }
+            Self::NotFollowed(name) => {
+                let name = clean(name);
+                (
+                    format!(" Its log `{name}` is a symbolic link, which was not followed."),
+                    format!("Run this check again and name both the zip and `{name}`."),
+                )
+            }
+        };
+        diagnosis.verdict = diagnosis.verdict.max(Verdict::Warn);
+        diagnosis.conclusion += &sentence;
+        diagnosis.actions.push(action);
+    }
 }
 
 /// Reads logs from disk, each only once.
@@ -291,26 +371,39 @@ struct DiskLogs {
     /// What each log says, by path without symlinks.
     reports: HashMap<PathBuf, LogFile>,
     folders: HashMap<PathBuf, Names>,
+    /// The files that the user named, as `entry_path` gives them.
+    named: HashSet<PathBuf>,
     /// Logs that belong to a zip, as paths without symlinks.
     paired: HashSet<PathBuf>,
 }
 
 impl DiskLogs {
     /// The log that belongs to the zip.
-    fn beside(&mut self, zip: &FoundFile, run: &mut Run) -> Option<LogReport> {
+    fn beside(&mut self, zip: &FoundFile, run: &mut Run) -> ZipLog {
+        let mut problem = None;
         for path in zip.locations() {
             let names = self.names_beside(path, run);
-            let Some(name) = pick_log(&file_name(path), &names.logs) else {
+            let zip_name = file_name(path);
+            let log = pick_log(&zip_name, &names.logs).map(|name| path.with_file_name(name));
+            if let Some(name) = pick_log(&zip_name, &names.unfollowed) {
+                let link = path.with_file_name(name);
+                run.skip(&link.display().to_string(), SYMLINK);
+                problem = Some(LogProblem::NotFollowed(name.to_string()));
+            }
+            let Some(log) = log else {
                 continue;
             };
-            let log = path.with_file_name(name);
             let real = log.canonicalize().unwrap_or_else(|_| log.clone());
-            if let LogFile::Log(report) = self.read(&log, &real, run) {
+            let file = self.read(&log, &real, run);
+            if !matches!(file, LogFile::Other) {
                 self.paired.insert(real);
-                return Some(*report);
+                return file.for_zip(file_name(&log));
             }
         }
-        None
+        ZipLog {
+            report: None,
+            problem,
+        }
     }
 
     /// The name of a zip that the log belongs to.
@@ -331,13 +424,10 @@ impl DiskLogs {
 
     /// The zips and logs in the folder that holds `path`.
     fn names_beside(&mut self, path: &Path, run: &mut Run) -> &Names {
-        let folder = match path.parent() {
-            Some(parent) if parent != Path::new("") => parent,
-            _ => Path::new("."),
-        };
+        let folder = folder_of(path);
         self.folders
             .entry(folder.to_path_buf())
-            .or_insert_with(|| list_names(folder, run))
+            .or_insert_with(|| list_names(folder, &self.named, run))
     }
 
     fn read(&mut self, path: &Path, real: &Path, run: &mut Run) -> LogFile {
@@ -348,21 +438,28 @@ impl DiskLogs {
     }
 }
 
-fn list_names(folder: &Path, run: &mut Run) -> Names {
+fn list_names(folder: &Path, named: &HashSet<PathBuf>, run: &mut Run) -> Names {
     let mut names = Names::default();
     let listed = fs::read_dir(folder).and_then(|entries| {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let list = if has_extension(&name, "zip") {
-                &mut names.zips
-            } else if has_extension(&name, "log") {
-                &mut names.logs
-            } else {
+            let is_zip = has_extension(&name, "zip");
+            if is_macos_stub(&name) || !(is_zip || has_extension(&name, "log")) {
                 continue;
-            };
-            if !is_macos_stub(&name) && entry.file_type()?.is_file() {
-                list.push(name);
+            }
+            let file_type = entry.file_type()?;
+            let is_link = file_type.is_symlink();
+            if !is_link && !file_type.is_file() {
+                continue;
+            }
+            if is_zip {
+                names.zips.push(name);
+            } else if is_link && !entry_path(&entry.path()).is_ok_and(|path| named.contains(&path))
+            {
+                names.unfollowed.push(name);
+            } else {
+                names.logs.push(name);
             }
         }
         Ok(())
@@ -431,7 +528,7 @@ impl Member<'_> {
     }
 }
 
-/// What a zip that is not a capture holds.
+/// What a zip holds besides evidence.
 #[derive(Default)]
 struct Inside {
     children: Vec<CaptureReport>,
@@ -452,7 +549,10 @@ impl Run<'_> {
     }
 
     fn skip(&mut self, place: &str, reason: &str) {
-        self.skipped.push(format!("{place}: {reason}"));
+        let line = format!("{place}: {reason}");
+        if !self.skipped.contains(&line) {
+            self.skipped.push(line);
+        }
     }
 
     fn read_log(&mut self, log: io::Result<impl Read>, place: &str) -> LogFile {
@@ -475,7 +575,7 @@ impl Run<'_> {
         src: &Source,
         name: String,
         place: &str,
-        log: Option<LogReport>,
+        log: ZipLog,
         depth: u32,
     ) -> CaptureReport {
         let checked = zipcheck::check(src, self.quick, self.progress)
@@ -484,14 +584,38 @@ impl Run<'_> {
             Ok(checked) => checked,
             Err(error) => return self.unreadable(name, place, log, &error),
         };
-        let log = log.or_else(|| self.embedded_log(contents.as_ref()?, place));
+        self.report_zip(zip, contents.as_ref(), name, place, log, depth)
+    }
+
+    /// Reports on a zip whose integrity was checked. `contents` is `None` when
+    /// its directory cannot be read.
+    fn report_zip(
+        &mut self,
+        zip: ZipReport,
+        contents: Option<&Contents>,
+        name: String,
+        place: &str,
+        log: ZipLog,
+        depth: u32,
+    ) -> CaptureReport {
+        let ZipLog {
+            report: mut log,
+            mut problem,
+        } = log;
+        if let Some(contents) = contents
+            && zip.is_capture
+            && log.is_none()
+        {
+            let embedded = self.embedded_log(contents, place);
+            log = embedded.report;
+            problem = problem.or(embedded.problem);
+        }
         let Inside {
             children,
             holds_extracted,
-        } = match &contents {
-            Some(contents) if !zip.is_capture => self.check_inside(contents, place, depth),
-            _ => Inside::default(),
-        };
+        } = contents
+            .map(|contents| self.check_inside(contents, zip.is_capture, place, depth))
+            .unwrap_or_default();
 
         let mut diagnosis = diagnose(Some(&zip), log.as_ref());
         // Without a directory, nobody can tell whether it is a capture.
@@ -503,6 +627,13 @@ impl Run<'_> {
                 "The zip is intact.".to_string()
             };
         }
+        if let Some(problem) = &problem {
+            if diagnosis.verdict == Verdict::Pass && zip.is_capture {
+                // The usual text would say that there is no log.
+                diagnosis.conclusion = "The zip is intact.".to_string();
+            }
+            problem.add_to(&mut diagnosis);
+        }
         if let Some(worst) = worst(&children) {
             diagnosis.verdict = diagnosis.verdict.max(worst);
             let mut counts = Counts::default();
@@ -512,7 +643,7 @@ impl Run<'_> {
         if holds_extracted {
             diagnosis.verdict = diagnosis.verdict.max(Verdict::Warn);
             diagnosis.actions.push(GET_ORIGINAL.to_string());
-            if plain && children.is_empty() {
+            if plain && children.is_empty() && problem.is_none() {
                 diagnosis.conclusion = format!("The zip is intact, but it {HOLDS_EXTRACTED}");
             } else {
                 diagnosis.conclusion += &format!(" It {HOLDS_EXTRACTED}");
@@ -528,42 +659,70 @@ impl Run<'_> {
     }
 
     /// Reads the `log.json` of a capture.
-    fn embedded_log(&mut self, contents: &Contents, place: &str) -> Option<LogReport> {
-        let entry = contents.entries().iter().find(|e| e.name() == "log.json")?;
+    fn embedded_log(&mut self, contents: &Contents, place: &str) -> ZipLog {
+        let name = "log.json";
+        let Some(entry) = contents.entries().iter().find(|e| e.name() == name) else {
+            return ZipLog::default();
+        };
         let report = contents.read(entry).and_then(|log| {
             log::analyze(BufReader::with_capacity(LOG_BUFFER, UntilDamage(log)), true)
         });
         match report {
-            Ok(report) => report,
-            Err(error) => {
-                // The zip check reports an entry that is damaged or encrypted.
-                if is_read_failure(&error) {
-                    self.error(&format!("{place}/log.json"), error);
-                }
-                None
+            Ok(report) => ZipLog {
+                report,
+                problem: None,
+            },
+            Err(error) if is_read_failure(&error) => {
+                self.error(&format!("{place}/{name}"), error);
+                LogFile::Unreadable.for_zip(name.to_string())
             }
+            // The zip check reports an entry that is damaged or encrypted.
+            Err(_) => ZipLog::default(),
         }
     }
 
-    /// Checks the zips and lone logs in a zip that is not a capture. If it has
-    /// any, it is a bundle.
-    fn check_inside(&mut self, contents: &Contents, place: &str, depth: u32) -> Inside {
+    /// Checks the zips and lone logs in a zip, except those that are evidence.
+    /// A zip that has any is a bundle.
+    fn check_inside(
+        &mut self,
+        contents: &Contents,
+        is_capture: bool,
+        place: &str,
+        depth: u32,
+    ) -> Inside {
         let paths: Vec<String> = contents
             .entries()
             .iter()
             .map(|entry| entry.name().replace('\\', "/"))
             .collect();
+        // The folders that hold a capture's members: empty, or ending in `/`.
         let extracted: BTreeSet<&str> = paths
             .iter()
-            .filter_map(|path| path.strip_suffix(CAPTURE_MARKER)?.strip_suffix('/'))
+            .filter_map(|path| path.strip_suffix(CAPTURE_MARKER))
+            .filter(|folder| folder.is_empty() || folder.ends_with('/'))
             .collect();
-        let is_evidence = |path: &str| {
-            path.match_indices('/')
-                .any(|(end, _)| extracted.contains(&path[..end]))
-        };
-        for folder in extracted.iter().filter(|folder| !is_evidence(folder)) {
-            self.skip(&format!("{place}/{folder}"), EXTRACTED);
+        if is_capture && !extracted.contains("") {
+            // An encrypted capture, whose `data.zip` is the capture itself.
+            return Inside::default();
         }
+        // The outermost evidence folder that holds the path.
+        let evidence_folder = |path: &str| {
+            path.match_indices('/')
+                .map(|(end, _)| end)
+                .find(|&end| {
+                    let start = path[..end].rfind('/').map_or(0, |slash| slash + 1);
+                    EVIDENCE_FOLDERS.contains(&&path[start..end])
+                        && extracted.contains(&path[..start])
+                })
+                .map(|end| path[..end].to_string())
+        };
+        let evidence: BTreeSet<String> = paths
+            .iter()
+            .filter_map(|path| evidence_folder(path))
+            .collect();
+        let holds_extracted = extracted
+            .iter()
+            .any(|folder| !folder.is_empty() && evidence_folder(folder).is_none());
 
         let mut members: Vec<Member> = contents
             .entries()
@@ -571,7 +730,7 @@ impl Run<'_> {
             .zip(&paths)
             .map(|(entry, path)| Member { entry, path })
             .filter(|member| !member.path.split('/').any(is_macos_stub))
-            .filter(|member| !is_evidence(member.path))
+            .filter(|member| evidence_folder(member.path).is_none())
             .collect();
         members.sort_by_key(|member| member.path);
         let zips: Vec<&Member> = members
@@ -581,7 +740,7 @@ impl Run<'_> {
 
         // The Velociraptor logs, by folder.
         let mut names: HashMap<&str, Vec<String>> = HashMap::new();
-        let mut logs: HashMap<&str, LogReport> = HashMap::new();
+        let mut logs: HashMap<&str, LogFile> = HashMap::new();
         for member in &members {
             if !has_extension(member.path, "log") {
                 continue;
@@ -590,8 +749,12 @@ impl Run<'_> {
             names.entry(folder).or_default().push(name.to_string());
             let log_place = format!("{place}/{}", member.path);
             let log = contents.read(member.entry);
-            if let LogFile::Log(report) = self.read_log(log, &log_place) {
-                logs.insert(member.path, *report);
+            let file = self.read_log(log, &log_place);
+            if !matches!(file, LogFile::Other) && logs.insert(member.path, file).is_some() {
+                self.error(
+                    &log_place,
+                    "the zip holds several logs with this same name; an earlier one was not used",
+                );
             }
         }
 
@@ -606,22 +769,30 @@ impl Run<'_> {
                 .and_then(|log| logs.get_key_value(log.as_str()))
                 .map(|(path, log)| {
                     paired.insert(*path);
-                    log.clone()
-                });
+                    log.clone().for_zip(file_name(Path::new(path)))
+                })
+                .unwrap_or_default();
             let child = self.check_member(contents, zip, place, log, depth + 1);
             children.push((zip.path, child));
         }
         for member in &members {
             if !paired.contains(member.path)
-                && let Some(log) = logs.remove(member.path)
+                && let Some(LogFile::Log(log)) = logs.remove(member.path)
             {
-                children.push((member.path, lone_log(member.entry.name(), log, None)));
+                children.push((member.path, lone_log(member.entry.name(), *log, None)));
             }
         }
         children.sort_by_key(|(path, _)| *path);
+        for folder in evidence {
+            // Every capture has its own evidence. That is only worth a line when
+            // the zip turns out to hold other things to check.
+            if folder.contains('/') || !children.is_empty() {
+                self.skip(&format!("{place}/{folder}"), EVIDENCE);
+            }
+        }
         Inside {
             children: children.into_iter().map(|(_, child)| child).collect(),
-            holds_extracted: !extracted.is_empty(),
+            holds_extracted,
         }
     }
 
@@ -631,7 +802,7 @@ impl Run<'_> {
         contents: &Contents,
         member: &Member,
         place: &str,
-        log: Option<LogReport>,
+        log: ZipLog,
         depth: u32,
     ) -> CaptureReport {
         let name = member.entry.name();
@@ -671,7 +842,7 @@ impl Run<'_> {
         &mut self,
         name: String,
         place: &str,
-        log: Option<LogReport>,
+        log: ZipLog,
         error: &io::Error,
     ) -> CaptureReport {
         self.error(place, error);
@@ -700,20 +871,24 @@ fn lone_log(name: String, log: LogReport, beside: Option<&str>) -> CaptureReport
 /// The report of a zip that exists but was not checked.
 fn unchecked(
     name: String,
-    log: Option<LogReport>,
+    log: ZipLog,
     verdict: Verdict,
     conclusion: &str,
     action: &str,
 ) -> CaptureReport {
+    let mut diagnosis = Diagnosis {
+        verdict,
+        conclusion: conclusion.to_string(),
+        actions: vec![action.to_string()],
+    };
+    if let Some(problem) = &log.problem {
+        problem.add_to(&mut diagnosis);
+    }
     CaptureReport {
         name,
         zip: None,
-        log,
-        diagnosis: Diagnosis {
-            verdict,
-            conclusion: conclusion.to_string(),
-            actions: vec![action.to_string()],
-        },
+        log: log.report,
+        diagnosis,
         children: Vec::new(),
     }
 }
@@ -732,16 +907,17 @@ struct Counts {
 }
 
 impl Counts {
-    /// Counts what is in nested bundles, not the bundles. The exception is a
-    /// bundle that did worse than its contents: it may have lost captures.
+    /// Counts what is in nested bundles, not the bundles. The exceptions are a
+    /// bundle that did worse than its contents, as it may have lost captures,
+    /// and one that is also a capture.
     fn add(&mut self, children: &[CaptureReport]) {
         for child in children {
             self.add(&child.children);
             let verdict = child.diagnosis.verdict;
-            if worst(&child.children).is_some_and(|worst| verdict <= worst) {
+            let is_capture = child.zip.as_ref().is_none_or(|zip| zip.is_capture);
+            if !is_capture && worst(&child.children).is_some_and(|worst| verdict <= worst) {
                 continue;
             }
-            let is_capture = child.zip.as_ref().is_none_or(|zip| zip.is_capture);
             match verdict {
                 Verdict::Pass if !is_capture => self.not_captures += 1,
                 Verdict::Pass => self.passed += 1,
@@ -772,5 +948,52 @@ impl<R: Read> Read for UntilDamage<R> {
             Err(error) if !is_read_failure(&error) => Ok(0),
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    #[test]
+    fn embedded_log_that_becomes_unreadable_is_never_a_pass() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = ZipWriter::new(file.as_file_mut());
+        for name in ["collection_context.json", "log.json", "uploads.json"] {
+            let options = SimpleFileOptions::default();
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"{}").unwrap();
+        }
+        writer.finish().unwrap();
+        let src = Source::file(file.path()).unwrap();
+        let zip = zipcheck::check(&src, false, &|_| {}).unwrap();
+        let contents = Contents::open(&src).unwrap();
+        file.close().unwrap();
+
+        let mut run = Run {
+            quick: false,
+            progress: &|_| {},
+            errors: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let name = "C.zip".to_string();
+        let log = ZipLog::default();
+        let report = run.report_zip(zip, contents.as_ref(), name, "C.zip", log, 0);
+        assert_eq!(report.diagnosis.verdict, Verdict::Warn);
+        assert_eq!(
+            report.diagnosis.conclusion,
+            "The zip is intact. Its log `log.json` could not be read."
+        );
+        assert_eq!(
+            report.diagnosis.actions,
+            ["Get a readable copy of `log.json` and run this check again."]
+        );
+        assert_eq!(run.errors.len(), 1);
+        assert!(run.errors[0].starts_with("C.zip/log.json: "));
     }
 }
