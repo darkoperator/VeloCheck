@@ -7,12 +7,10 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet, RegexSetBuilder};
 
-use crate::model::{Finding, Severity};
+use crate::model::{Finding, Severity, excerpt};
 
 /// Most `unrecognized` groups kept; later new messages are counted together.
 const MAX_GROUPS: usize = 1000;
-/// Longest example, in characters.
-const MAX_EXAMPLE: usize = 300;
 
 const UNRECOGNIZED: &str = "unrecognized";
 const UNRECOGNIZED_TITLE: &str = "Unrecognized error message";
@@ -142,10 +140,11 @@ impl Findings {
                 code,
                 title: title.to_string(),
                 count: 0,
-                example: Some(excerpt(message).to_string()),
+                examples: Vec::new(),
             });
         }
         self.list[index].count += 1;
+        self.list[index].add_example(message);
     }
 
     /// The findings, worst first and then most frequent.
@@ -153,13 +152,5 @@ impl Findings {
         self.list
             .sort_by_key(|finding| Reverse((finding.severity, finding.count)));
         self.list
-    }
-}
-
-/// The start of a message, cut on a character boundary.
-fn excerpt(message: &str) -> &str {
-    match message.char_indices().nth(MAX_EXAMPLE) {
-        Some((end, _)) => &message[..end],
-        None => message,
     }
 }

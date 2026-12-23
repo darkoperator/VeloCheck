@@ -158,7 +158,7 @@ impl Printer<'_> {
         if finding.count > 1 {
             title += &format!(" (x{})", finding.count);
         }
-        let Some(example) = &finding.example else {
+        let Some(example) = finding.examples.first() else {
             return self.line(indent, label, style, body, &title);
         };
         let example = format!("e.g. {}", clean(example));

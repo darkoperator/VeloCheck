@@ -1,7 +1,14 @@
+#[allow(dead_code)]
+mod common;
+
 use velocheck::diagnose::diagnose;
 use velocheck::model::{
     Completion, Diagnosis, Finding, LogFormat, LogReport, Severity, Verdict, ZipReport, ZipState,
 };
+use velocheck::source::Source;
+use velocheck::zipcheck;
+
+use common::{split_zip, write_file};
 
 use Completion::{Complete, StoppedEarly, Unknown};
 use Verdict::{Fail, Pass, Warn};
@@ -70,7 +77,7 @@ fn finding(severity: Severity, code: &'static str) -> Finding {
         code,
         title: format!("Title of {code}"),
         count: 1,
-        example: None,
+        examples: Vec::new(),
     }
 }
 
@@ -454,4 +461,207 @@ fn log_without_zip_reports_other_problems() {
 fn nothing_to_check_warns() {
     let d = check(None, None, Warn);
     says(&d, "no zip");
+}
+
+const OVERWRITES: &str = "Extracting overwrites copies that share a name.";
+const DO_NOT_RELY: &str =
+    "Do not rely on the listed files, or on any copy extracted from this zip.";
+const FAILED_WRITE: &str =
+    "The likely cause is a failed write to the output drive during collection.";
+const COPYING_WILL_NOT_HELP: &str =
+    "The zip matches the log's hash, so copying it again will not help.";
+const NOT_KNOWN_WHEN: &str = "It is not known whether this happened during collection or copying.";
+
+/// The check of a real zip with a file split in two, the first piece damaged.
+fn split() -> ZipReport {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_file(dir.path(), "HOST01.zip", &split_zip());
+    zipcheck::check(&Source::file(&path).unwrap(), false, &|_| {}).unwrap()
+}
+
+/// A damaged zip with a readable directory of 10 entries.
+fn bad_entries(count: u64, others: &[&'static str]) -> ZipReport {
+    let mut zip = zip_with(Damaged, others);
+    zip.entries = 10;
+    let mut bad = finding(Severity::Critical, "bad-entry");
+    bad.count = count;
+    zip.findings.insert(0, bad);
+    zip
+}
+
+fn different_drive() -> String {
+    format!("Re-collect the listed files to a different drive: `{COMMAND}` {EXAMPLE_NOTE}")
+}
+
+#[test]
+fn split_file_with_equal_hash_was_a_failed_write() {
+    let zip = split();
+    let d = check(
+        Some(&zip),
+        Some(&log(Complete, zip.sha256.as_deref())),
+        Fail,
+    );
+    assert_eq!(
+        d.conclusion,
+        format!(
+            "1 file inside the zip is damaged; the rest were verified. {FAILED_WRITE} {COPYING_WILL_NOT_HELP}"
+        )
+    );
+    assert_eq!(
+        d.actions,
+        [format!("{DO_NOT_RELY} {OVERWRITES}"), different_drive()]
+    );
+    assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+}
+
+#[test]
+fn split_file_without_a_hash_to_compare_does_not_mention_one() {
+    for log in [
+        None,
+        Some(log(Unknown, None)),
+        Some(log(StoppedEarly, None)),
+    ] {
+        let d = check(Some(&split()), log.as_ref(), Fail);
+        assert_eq!(
+            d.conclusion,
+            format!("1 file inside the zip is damaged; the rest were verified. {FAILED_WRITE}")
+        );
+        assert_eq!(
+            d.actions,
+            [format!("{DO_NOT_RELY} {OVERWRITES}"), different_drive()]
+        );
+        assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+    }
+}
+
+#[test]
+fn split_file_with_different_hash_was_damaged_after_collection() {
+    let d = check(Some(&split()), Some(&log(Complete, Some(OTHER_HASH))), Fail);
+    says(&d, "likely damaged after collection");
+    advises(&d, "Re-copy the zip");
+    never_advises(&d, "--tempdir");
+    assert!(!format!("{d:?}").contains("full disk"), "{d:?}");
+}
+
+#[test]
+fn bad_entries_with_equal_hash_were_a_failed_write() {
+    let mut log = good_log();
+    log.output_prefix = Some(r"D:\Out".to_string());
+    let d = check(Some(&bad_entries(3, &[])), Some(&log), Fail);
+    assert_eq!(
+        d.conclusion,
+        format!(
+            "3 files inside the zip are damaged; the rest were verified. {FAILED_WRITE} {COPYING_WILL_NOT_HELP}"
+        )
+    );
+    assert_eq!(
+        d.actions,
+        [
+            DO_NOT_RELY.to_string(),
+            format!(
+                r"{} This run wrote its output to `D:\Out`.",
+                different_drive()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn bad_entries_of_unknown_origin_ask_for_the_log_or_a_fresh_copy() {
+    for log in [
+        None,
+        Some(log(Unknown, None)),
+        Some(log(StoppedEarly, None)),
+        Some(log(Complete, None)),
+    ] {
+        let d = check(Some(&bad_entries(2, &[])), log.as_ref(), Fail);
+        assert_eq!(
+            d.conclusion,
+            format!("2 files inside the zip are damaged; the rest were verified. {NOT_KNOWN_WHEN}")
+        );
+        assert_eq!(d.actions.len(), 1, "{d:?}");
+        advises(&d, "`.log`");
+        advises(&d, "fresh copy");
+        never_advises(&d, "--tempdir");
+    }
+}
+
+#[test]
+fn the_rest_were_verified_is_said_only_when_true() {
+    let claim = "the rest were verified";
+    for (codes, not_verified) in [
+        (&["encrypted"][..], "Encrypted files were not verified."),
+        (
+            &["unsupported-method"],
+            "Files with an unsupported compression method were not verified.",
+        ),
+        (
+            &["encrypted", "unsupported-method"],
+            "Encrypted files and files with an unsupported compression method were not verified.",
+        ),
+    ] {
+        let d = check(Some(&bad_entries(2, codes)), Some(&good_log()), Fail);
+        assert!(!d.conclusion.contains(claim), "{d:?}");
+        says(&d, "2 files inside the zip are damaged. ");
+        says(&d, not_verified);
+    }
+    // There is no rest.
+    let d = check(Some(&bad_entries(10, &[])), None, Fail);
+    says(&d, "10 files inside the zip are damaged. ");
+    assert!(!d.conclusion.contains(claim), "{d:?}");
+}
+
+#[test]
+fn causes_the_log_states_are_named_beside_damaged_entries() {
+    let full = full_disk(log(Complete, None));
+    let starved = with(log(Complete, None), Severity::Critical, "memory-limit");
+    let crashed = with(log(Complete, None), Severity::Critical, "crash");
+    let both = with(full_disk(log(Complete, None)), Severity::Critical, "crash");
+    for (log, texts) in [
+        (full, &["disk full"][..]),
+        (starved, &["memory limit"]),
+        (crashed, &["Title of crash"]),
+        (both, &["disk full", "Title of crash"]),
+    ] {
+        for hash in [None, Some(HASH), Some(OTHER_HASH)] {
+            for others in [&[][..], &["split-file"]] {
+                let mut log = log.clone();
+                log.container_hash = hash.map(str::to_string);
+                let d = check(Some(&bad_entries(2, others)), Some(&log), Fail);
+                for text in texts {
+                    says(&d, text);
+                }
+                advises(&d, "e-collect");
+                let commands = d.actions.iter().filter(|a| a.contains(COMMAND)).count();
+                assert!(commands <= 1, "{d:?}");
+                if texts.contains(&"disk full") {
+                    assert_eq!(commands, 1, "{d:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unreadable_directory_keeps_the_general_advice() {
+    for code in ["truncated", "bad-directory"] {
+        let zip = zip_with(Damaged, &[code]);
+        let d = check(Some(&zip), Some(&good_log()), Fail);
+        says(&d, "when it was written");
+        let d = check(Some(&zip), None, Fail);
+        says(&d, "unknown");
+    }
+}
+
+#[test]
+fn intact_with_repeated_names_warns_about_extracting() {
+    let d = check(
+        Some(&zip_with(Intact, &["duplicate-names"])),
+        Some(&good_log()),
+        Warn,
+    );
+    says(&d, "The zip is intact, but");
+    says(&d, "extracting the zip can overwrite one copy with another");
+    assert_eq!(d.actions.len(), 1);
+    advises(&d, "share a name");
 }

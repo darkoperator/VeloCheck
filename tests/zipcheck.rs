@@ -10,7 +10,10 @@ use velocheck::zipcheck::check;
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod};
 
-use common::{CAPTURE, deflated_zip, stored_zip, truncate, write_file, zip_with};
+use common::{
+    CAPTURE, SPLIT_NAME, deflated_zip, positions, replace, split_zip, stored_zip, truncate,
+    write_file, zip_with,
+};
 
 const LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 const DIRECTORY_HEADER: &[u8] = b"PK\x01\x02";
@@ -40,19 +43,6 @@ fn codes(report: &ZipReport) -> Vec<&str> {
 fn only(report: &ZipReport) -> &Finding {
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     &report.findings[0]
-}
-
-fn positions(bytes: &[u8], needle: &[u8]) -> Vec<usize> {
-    (0..bytes.len())
-        .filter(|&i| bytes[i..].starts_with(needle))
-        .collect()
-}
-
-/// Overwrites every `from` with `to`, which has the same length.
-fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) {
-    for at in positions(bytes, from) {
-        bytes[at..at + to.len()].copy_from_slice(to);
-    }
 }
 
 #[test]
@@ -156,7 +146,7 @@ fn bad_crc() {
     assert_eq!(finding.code, "bad-entry");
     assert_eq!(finding.severity, Severity::Critical);
     assert_eq!(finding.count, 1);
-    assert_eq!(finding.example.as_deref(), Some("uploads/auto/C%3A/a.txt"));
+    assert_eq!(finding.examples, ["uploads/auto/C%3A/a.txt"]);
     assert_eq!(report.sha256, sha256(&zip));
 }
 
@@ -210,7 +200,7 @@ fn many_bad_entries_give_one_finding() {
     let finding = only(&report);
     assert_eq!(finding.code, "bad-entry");
     assert_eq!(finding.count, 2);
-    let example = finding.example.as_deref().unwrap();
+    let example = &finding.examples[0];
     assert!(example.starts_with('a') && !example.contains('\x1b'));
 }
 
@@ -400,25 +390,81 @@ fn duplicate_names() {
     assert_eq!(report.state, ZipState::Intact);
     let finding = only(&report);
     assert_eq!(finding.code, "duplicate-names");
-    assert_eq!(finding.severity, Severity::Info);
+    assert_eq!(finding.severity, Severity::Warning);
     assert_eq!(finding.count, 1);
-    assert_eq!(finding.example.as_deref(), Some("a1"));
+    assert_eq!(finding.examples, ["a1"]);
     assert!(finding.title.contains("overwrite"));
     assert_eq!(report.entries, 3);
 }
 
 #[test]
-fn damage_in_either_duplicate_is_found() {
+fn damage_in_either_duplicate_is_a_split_file() {
     for data in [b"first".as_slice(), b"second"] {
         let mut zip = zip_with_duplicates();
         let at = positions(&zip, data)[0];
         zip[at] ^= 1;
         let report = full(&zip);
         assert_eq!(report.state, ZipState::Damaged);
-        assert_eq!(codes(&report), ["bad-entry", "duplicate-names"]);
-        assert_eq!(report.findings[0].count, 1);
-        assert_eq!(report.findings[0].example.as_deref(), Some("a1"));
+        assert_eq!(codes(&report), ["bad-entry", "split-file"]);
+        for finding in &report.findings {
+            assert_eq!(finding.severity, Severity::Critical);
+            assert_eq!(finding.count, 1);
+            assert_eq!(finding.examples, ["a1"]);
+        }
+        assert_eq!(
+            report.findings[1].title,
+            "Damaged files that were written more than once"
+        );
     }
+}
+
+#[test]
+fn repeated_names_are_split_files_only_when_a_copy_is_damaged() {
+    // Three copies of the split file, two of them damaged, and a sound pair.
+    let mut zip = stored_zip(&[
+        ("s1", b"damage"),
+        ("s2", b"damage"),
+        ("s3", b"fine"),
+        ("d1", b"fine"),
+        ("d2", b"fine"),
+    ]);
+    for (from, to) in [(b"s2", b"s1"), (b"s3", b"s1"), (b"d2", b"d1")] {
+        replace(&mut zip, from, to);
+    }
+    replace(&mut zip, b"damage", b"DAMAGE");
+    let report = full(&zip);
+    assert_eq!(
+        codes(&report),
+        ["bad-entry", "split-file", "duplicate-names"]
+    );
+    let counts: Vec<_> = report.findings.iter().map(|f| f.count).collect();
+    assert_eq!(counts, [2, 1, 1]);
+    assert_eq!(report.findings[0].examples, ["s1"]);
+    assert_eq!(report.findings[1].examples, ["s1"]);
+    assert_eq!(report.findings[2].examples, ["d1"]);
+}
+
+#[test]
+fn quick_mode_cannot_see_that_a_repeated_file_is_damaged() {
+    let report = check_with(&split_zip(), true);
+    assert_eq!(report.state, ZipState::Partial);
+    assert_eq!(codes(&report), ["quick", "duplicate-names"]);
+    assert_eq!(report.findings[1].examples, [SPLIT_NAME]);
+}
+
+#[test]
+fn at_most_100_examples_are_kept_in_order() {
+    let mut names: Vec<_> = (0..150).map(|n| format!("bad{n}.txt")).collect();
+    names[0] = "é".repeat(400);
+    let entries: Vec<_> = names.iter().map(|n| (n.as_str(), &b"damage"[..])).collect();
+    let mut zip = stored_zip(&entries);
+    replace(&mut zip, b"damage", b"DAMAGE");
+    let report = full(&zip);
+    let finding = only(&report);
+    assert_eq!(finding.count, 150);
+    assert_eq!(finding.examples.len(), 100);
+    assert_eq!(finding.examples[0], "é".repeat(300));
+    assert_eq!(finding.examples[1..], names[1..100]);
 }
 
 #[test]
@@ -434,7 +480,7 @@ fn encrypted() {
     assert_eq!(finding.code, "encrypted");
     assert_eq!(finding.severity, Severity::Warning);
     assert_eq!(finding.count, 2);
-    assert_eq!(finding.example.as_deref(), Some("secret1"));
+    assert_eq!(finding.examples, ["secret1", "secret2"]);
 }
 
 #[test]
@@ -462,7 +508,7 @@ fn unsupported_method() {
     assert_eq!(report.state, ZipState::Partial);
     assert_eq!(only(&report).code, "unsupported-method");
     assert_eq!(only(&report).severity, Severity::Warning);
-    assert_eq!(only(&report).example.as_deref(), Some("a.txt"));
+    assert_eq!(only(&report).examples, ["a.txt"]);
 }
 
 #[test]
@@ -506,7 +552,7 @@ fn missing_member() {
     assert_eq!(report.state, ZipState::Intact);
     assert_eq!(only(&report).code, "missing-member");
     assert_eq!(only(&report).severity, Severity::Warning);
-    assert_eq!(only(&report).example.as_deref(), Some("uploads.json"));
+    assert_eq!(only(&report).examples, ["uploads.json"]);
 
     let report = without("client_info.json");
     assert_eq!(report.state, ZipState::Intact);

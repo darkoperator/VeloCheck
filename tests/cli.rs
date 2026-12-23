@@ -276,7 +276,7 @@ fn report_of(text: &str) -> RunReport {
         code: "test",
         title: format!("title {text}"),
         count: 1,
-        example: Some(format!("example {text}")),
+        examples: vec![format!("example {text}")],
     };
     let zip = ZipReport {
         state: ZipState::Damaged,

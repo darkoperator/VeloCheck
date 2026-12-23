@@ -2,7 +2,9 @@
 //!
 //! A cause the log does not state is worded as "likely".
 
-use crate::model::{Completion, Diagnosis, LogReport, Severity, Verdict, ZipReport, ZipState};
+use crate::model::{
+    Completion, Diagnosis, Finding, LogReport, Severity, Verdict, ZipReport, ZipState,
+};
 
 /// Log findings that leave holes in an otherwise finished collection.
 const GAP_CODES: [&str; 4] = [
@@ -103,6 +105,7 @@ fn partial(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
 /// The first cause that applies wins, from the surest to the least sure.
 fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
     let (mut conclusion, actions) = match log {
+        _ if let Some(bad) = bad_entries(zip) => damaged_entries(zip, bad, log),
         Some(log) if log.out_of_space => stated_cause(disk_full(log)),
         Some(log) if let Some(problem) = critical(log) => stated_cause(problem),
         Some(log) if hashes_match(zip, log) == Some(true) => (
@@ -113,14 +116,11 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
             format!("The zip is damaged, and the log stops before the collection finished. The likely cause is that the collection was interrupted by {STOPPED_CAUSES}."),
             vec![re_collect_elsewhere(log)],
         ),
-        Some(log) if log.completion == Completion::Complete || log.container_hash.is_some() => {
-            let conclusion = if hashes_match(zip, log) == Some(false) {
-                "The collection finished, but the zip is damaged and no longer matches the log. It was likely damaged after collection."
-            } else {
-                "The collection finished, but the zip is damaged. It was likely damaged after collection, but this could not be confirmed."
-            };
-            (conclusion.to_string(), vec![re_copy(log)])
-        }
+        Some(log) if hashes_match(zip, log) == Some(false) => damaged_after_collection(log),
+        Some(log) if log.completion == Completion::Complete || log.container_hash.is_some() => (
+            "The collection finished, but the zip is damaged. It was likely damaged after collection, but this could not be confirmed.".to_string(),
+            vec![re_copy(log)],
+        ),
         _ => (
             "The zip is damaged and the cause is unknown.".to_string(),
             vec![
@@ -137,6 +137,95 @@ fn damaged(zip: &ZipReport, log: Option<&LogReport>) -> Diagnosis {
         conclusion,
         actions,
     }
+}
+
+/// The finding for damaged entries, if the zip is otherwise whole.
+fn bad_entries(zip: &ZipReport) -> Option<&Finding> {
+    if has(zip, "truncated") || has(zip, "bad-directory") {
+        return None;
+    }
+    zip.findings.iter().find(|f| f.code == "bad-entry")
+}
+
+/// Explains damaged entries in a zip that is otherwise whole. That does not
+/// look like a cut-off copy or collection, so the cause is judged differently.
+fn damaged_entries(
+    zip: &ZipReport,
+    bad: &Finding,
+    log: Option<&LogReport>,
+) -> (String, Vec<String>) {
+    let matches = log.and_then(|log| hashes_match(zip, log));
+    let split = has(zip, "split-file");
+    let (mut conclusion, mut actions) = match log {
+        Some(log) if matches == Some(false) => damaged_after_collection(log),
+        _ if split || matches == Some(true) => {
+            let mut conclusion = format!(
+                "{} The likely cause is a failed write to the output drive during collection.",
+                damaged_count(zip, bad)
+            );
+            if matches == Some(true) {
+                conclusion += " The zip matches the log's hash, so copying it again will not help.";
+            }
+            let mut distrust =
+                "Do not rely on the listed files, or on any copy extracted from this zip."
+                    .to_string();
+            if split {
+                distrust += " Extracting overwrites copies that share a name.";
+            }
+            let re_collect = re_collect("Re-collect the listed files to a different drive:", log);
+            (conclusion, vec![distrust, re_collect])
+        }
+        _ => (
+            format!(
+                "{} It is not known whether this happened during collection or copying.",
+                damaged_count(zip, bad)
+            ),
+            vec!["Ask for the collection's complete `.log`, to compare its `Container hash` with the SHA-256 of this zip, or for a fresh copy of the zip.".to_string()],
+        ),
+    };
+
+    if let Some(log) = log {
+        let full = log.out_of_space.then(|| disk_full(log));
+        for problem in full.into_iter().chain(critical(log)) {
+            conclusion += &format!(" Also, {}.", problem.clause);
+            for action in problem.actions {
+                // The command is given once.
+                if !(action.contains(RE_COLLECT_COMMAND)
+                    && actions.iter().any(|a| a.contains(RE_COLLECT_COMMAND)))
+                {
+                    actions.push(action);
+                }
+            }
+        }
+    }
+    (conclusion, actions)
+}
+
+/// How many files are damaged, and whether all others are known to be good.
+fn damaged_count(zip: &ZipReport, bad: &Finding) -> String {
+    let damaged = match bad.count {
+        1 => "1 file inside the zip is damaged".to_string(),
+        count => format!("{count} files inside the zip are damaged"),
+    };
+    // An entry that cannot be read may also be among the damaged ones, so
+    // nothing is said about how many others were verified.
+    let not_verified = match (has(zip, "encrypted"), has(zip, "unsupported-method")) {
+        (true, true) => "Encrypted files and files with an unsupported compression method",
+        (true, false) => "Encrypted files",
+        (false, true) => "Files with an unsupported compression method",
+        (false, false) if bad.count < zip.entries => {
+            return format!("{damaged}; the rest were verified.");
+        }
+        (false, false) => return format!("{damaged}."),
+    };
+    format!("{damaged}. {not_verified} were not verified.")
+}
+
+fn damaged_after_collection(log: &LogReport) -> (String, Vec<String>) {
+    (
+        "The collection finished, but the zip is damaged and no longer matches the log. It was likely damaged after collection.".to_string(),
+        vec![re_copy(log)],
+    )
 }
 
 fn re_copy(log: &LogReport) -> String {
@@ -223,7 +312,7 @@ fn problems(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Vec<Problem> {
             });
         }
     }
-    if zip.is_some_and(|zip| zip.findings.iter().any(|f| f.code == "missing-member")) {
+    if zip.is_some_and(|zip| has(zip, "missing-member")) {
         problems.push(Problem {
             clause: "files that every collection should have are missing".to_string(),
             actions: vec!["Check that this is the whole collection. If `log.json` or `uploads.json` is missing and you need it, re-collect.".to_string()],
@@ -241,7 +330,17 @@ fn problems(zip: Option<&ZipReport>, log: Option<&LogReport>) -> Vec<Problem> {
         });
     }
     problems.extend(log.and_then(gaps));
+    if zip.is_some_and(|zip| has(zip, "duplicate-names")) {
+        problems.push(Problem {
+            clause: "some files share a name: extracting the zip can overwrite one copy with another".to_string(),
+            actions: vec!["Extract the zip with a tool that can rename files that share a name, to keep every copy.".to_string()],
+        });
+    }
     problems
+}
+
+fn has(zip: &ZipReport, code: &str) -> bool {
+    zip.findings.iter().any(|f| f.code == code)
 }
 
 fn disk_full(log: &LogReport) -> Problem {
@@ -315,12 +414,16 @@ fn compare_hashes() -> &'static str {
 }
 
 fn re_collect_elsewhere(log: &LogReport) -> String {
-    let mut action =
-        format!("Re-collect to a drive with more free space: {RE_COLLECT_COMMAND} {COMMAND_NOTE}");
-    if let Some(output) = &log.output_prefix {
+    re_collect("Re-collect to a drive with more free space:", Some(log))
+}
+
+/// The command to collect again, after `lead`, and the folders this run used.
+fn re_collect(lead: &str, log: Option<&LogReport>) -> String {
+    let mut action = format!("{lead} {RE_COLLECT_COMMAND} {COMMAND_NOTE}");
+    if let Some(output) = log.and_then(|log| log.output_prefix.as_ref()) {
         action += &format!(" This run wrote its output to `{output}`.");
     }
-    if let Some(temp) = &log.temp_dir {
+    if let Some(temp) = log.and_then(|log| log.temp_dir.as_ref()) {
         action += &format!(" It used `{temp}` for temporary files.");
     }
     action

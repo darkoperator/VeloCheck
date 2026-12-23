@@ -57,3 +57,33 @@ pub fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     fs::write(&path, bytes).unwrap();
     path
 }
+
+/// The name that both pieces in `split_zip` have.
+pub const SPLIT_NAME: &str = "uploads/auto/C%3A/big.db";
+
+/// A capture with a file whose write failed: its damaged first piece, then the
+/// rest of its data under the same name.
+pub fn split_zip() -> Vec<u8> {
+    // The zip writer refuses repeated names, so the second is changed after.
+    let second = SPLIT_NAME.replace("big", "BIG");
+    let mut entries = CAPTURE.to_vec();
+    entries.push((SPLIT_NAME, b"first piece"));
+    entries.push((&second, b"second piece"));
+    let mut zip = stored_zip(&entries);
+    replace(&mut zip, second.as_bytes(), SPLIT_NAME.as_bytes());
+    replace(&mut zip, b"first piece", b"FIRST piece");
+    zip
+}
+
+pub fn positions(bytes: &[u8], needle: &[u8]) -> Vec<usize> {
+    (0..bytes.len())
+        .filter(|&i| bytes[i..].starts_with(needle))
+        .collect()
+}
+
+/// Overwrites every `from` with `to`, which has the same length.
+pub fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+    for at in positions(bytes, from) {
+        bytes[at..at + to.len()].copy_from_slice(to);
+    }
+}

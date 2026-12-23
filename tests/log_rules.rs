@@ -199,7 +199,7 @@ fn unknown_error_visible() {
     let finding = &report.findings[0];
     assert_eq!(finding.severity, Warning);
     assert_eq!(finding.count, 1);
-    assert_eq!(finding.example.as_deref(), Some(message));
+    assert_eq!(finding.examples, [message]);
 }
 
 #[test]
@@ -234,7 +234,18 @@ fn groups_repeats() {
     let report = text(&messages);
     assert_eq!(codes(&report.findings), ["protected-process"]);
     assert_eq!(report.findings[0].count, 500);
-    assert_eq!(report.findings[0].example.as_deref(), Some(messages[0]));
+    assert_eq!(report.findings[0].examples, messages[..100]);
+}
+
+#[test]
+fn examples_are_distinct_and_in_order() {
+    let report = text(&["plugin 2 failed", "plugin 1 failed", "plugin 2 failed"]);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].count, 3);
+    assert_eq!(
+        report.findings[0].examples,
+        ["plugin 2 failed", "plugin 1 failed"]
+    );
 }
 
 #[test]
@@ -275,7 +286,7 @@ fn findings_are_worst_first_then_most_frequent() {
 #[test]
 fn long_example_is_cut_on_a_char_boundary() {
     let message = format!("failed {}", "é".repeat(1000));
-    let example = text(&[&message]).findings[0].example.clone().unwrap();
+    let example = text(&[&message]).findings[0].examples[0].clone();
     assert_eq!(example.chars().count(), 300);
     assert!(message.starts_with(&example));
 }
@@ -302,7 +313,7 @@ fn group_cap() {
     let unrecognized = report.findings.iter().filter(|f| f.code == "unrecognized");
     assert_eq!(unrecognized.map(|f| f.count).sum::<u64>(), 5000);
     let overflow = report.findings.iter().find(|f| f.count == 4000).unwrap();
-    assert_eq!(overflow.example.as_deref(), Some("plugin baaa failed"));
+    assert_eq!(overflow.examples[0], "plugin baaa failed");
 }
 
 #[test]

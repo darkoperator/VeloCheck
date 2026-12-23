@@ -3,7 +3,7 @@
 //! The directory is read here rather than by a zip crate because crates index
 //! entries by name. Real captures repeat names, and every copy must be checked.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::panic::resume_unwind;
 use std::thread;
@@ -46,6 +46,7 @@ pub fn check(src: &Source, quick: bool, progress: &(dyn Fn(u64) + Sync)) -> io::
     let mut findings = Vec::new();
     let directory = open_directory(src, &mut findings)?;
     let mut sha256 = None;
+    let mut damaged = HashSet::new();
     if quick {
         if let Some(directory) = &directory {
             find_unverifiable(directory, &mut findings);
@@ -62,15 +63,16 @@ pub fn check(src: &Source, quick: bool, progress: &(dyn Fn(u64) + Sync)) -> io::
                 Some(directory) => src
                     .open()
                     .and_then(|mut reader| check_entries(&mut reader, directory, &mut findings)),
-                None => Ok(()),
+                None => Ok(HashSet::new()),
             };
             let hash = hash.join().unwrap_or_else(|panic| resume_unwind(panic))?;
-            checked.map(|()| hash)
+            damaged = checked?;
+            io::Result::Ok(hash)
         })?);
     }
     let is_capture = directory
         .as_ref()
-        .is_some_and(|directory| check_names(&directory.entries, &mut findings));
+        .is_some_and(|directory| check_names(&directory.entries, &damaged, &mut findings));
 
     Ok(ZipReport {
         state: state(&findings),
@@ -87,7 +89,9 @@ fn state(findings: &[Finding]) -> ZipState {
     let has = |test: fn(&Finding) -> bool| findings.iter().any(test);
     if has(|f| f.severity == Severity::Critical) {
         ZipState::Damaged
-    } else if has(|f| f.severity == Severity::Warning && f.code != "missing-member") {
+    } else if has(|f| {
+        f.severity == Severity::Warning && !matches!(f.code, "missing-member" | "duplicate-names")
+    }) {
         ZipState::Partial
     } else {
         ZipState::Intact
@@ -100,7 +104,7 @@ fn finding(severity: Severity, code: &'static str, title: &str) -> Finding {
         code,
         title: title.to_string(),
         count: 1,
-        example: None,
+        examples: Vec::new(),
     }
 }
 
@@ -421,58 +425,62 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from(u32_at(bytes, at)) | u64::from(u32_at(bytes, at + 4)) << 32
 }
 
-/// Entries that share a problem.
-#[derive(Default)]
-struct Tally {
-    count: u64,
-    first: Option<String>,
-}
+/// Counts entries that share a problem.
+struct Tally(Finding);
 
 impl Tally {
-    fn add(&mut self, name: &[u8]) {
-        self.count += 1;
-        self.first
-            .get_or_insert_with(|| clean(&String::from_utf8_lossy(name)));
+    fn new(severity: Severity, code: &'static str, title: &str) -> Self {
+        Self(Finding {
+            count: 0,
+            ..finding(severity, code, title)
+        })
     }
 
-    fn report(self, severity: Severity, code: &'static str, title: &str, to: &mut Vec<Finding>) {
-        if self.count > 0 {
-            to.push(Finding {
-                count: self.count,
-                example: self.first,
-                ..finding(severity, code, title)
-            });
+    fn add(&mut self, name: &[u8]) {
+        self.0.count += 1;
+        self.0.add_example(&clean(&String::from_utf8_lossy(name)));
+    }
+
+    fn report(self, to: &mut Vec<Finding>) {
+        if self.0.count > 0 {
+            to.push(self.0);
         }
     }
 }
 
-/// Checks every entry, and reads all data that can be read.
-fn check_entries(
+/// Checks every entry, and reads all data that can be read. Returns the names
+/// of the damaged entries.
+fn check_entries<'a>(
     reader: &mut (impl Read + Seek),
-    directory: &Directory,
+    directory: &'a Directory,
     findings: &mut Vec<Finding>,
-) -> io::Result<()> {
-    let mut bad = Tally::default();
+) -> io::Result<HashSet<&'a [u8]>> {
+    let mut damaged = HashSet::new();
+    let mut bad = Tally::new(Severity::Critical, "bad-entry", "Damaged files in the zip");
     let mut buffer = vec![0; READ_SIZE];
     for entry in &directory.entries {
         if !entry_is_good(reader, entry, directory.start, &mut buffer)? {
             bad.add(&entry.name);
+            damaged.insert(&*entry.name);
         }
     }
-    bad.report(
-        Severity::Critical,
-        "bad-entry",
-        "Damaged files in the zip",
-        findings,
-    );
+    bad.report(findings);
     find_unverifiable(directory, findings);
-    Ok(())
+    Ok(damaged)
 }
 
 /// Reports the entries whose data cannot be read.
 fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
-    let mut encrypted = Tally::default();
-    let mut unsupported = Tally::default();
+    let mut encrypted = Tally::new(
+        Severity::Warning,
+        "encrypted",
+        "Encrypted files could not be verified",
+    );
+    let mut unsupported = Tally::new(
+        Severity::Warning,
+        "unsupported-method",
+        "Files with an unsupported compression method could not be verified",
+    );
     for entry in &directory.entries {
         if entry.is_encrypted() {
             encrypted.add(&entry.name);
@@ -480,18 +488,8 @@ fn find_unverifiable(directory: &Directory, findings: &mut Vec<Finding>) {
             unsupported.add(&entry.name);
         }
     }
-    encrypted.report(
-        Severity::Warning,
-        "encrypted",
-        "Encrypted files could not be verified",
-        findings,
-    );
-    unsupported.report(
-        Severity::Warning,
-        "unsupported-method",
-        "Files with an unsupported compression method could not be verified",
-        findings,
-    );
+    encrypted.report(findings);
+    unsupported.report(findings);
 }
 
 /// Whether nothing is wrong with the entry. For data that cannot be read, only
@@ -593,24 +591,37 @@ fn contents_match(contents: &mut impl Read, entry: &Entry, buffer: &mut [u8]) ->
     Ok(size == entry.size && crc.finalize() == entry.crc)
 }
 
-/// Reports repeated names, and members a capture should have. Returns whether
-/// this is a capture.
-fn check_names(entries: &[Entry], findings: &mut Vec<Finding>) -> bool {
-    let mut names = HashSet::new();
-    let mut repeated = Tally::default();
+/// Reports each repeated name once, and members a capture should have.
+/// `damaged` holds the names of damaged entries. Returns whether this is a
+/// capture.
+fn check_names(entries: &[Entry], damaged: &HashSet<&[u8]>, findings: &mut Vec<Finding>) -> bool {
+    let mut split = Tally::new(
+        Severity::Critical,
+        "split-file",
+        "Damaged files that were written more than once",
+    );
+    let mut repeated = Tally::new(
+        Severity::Warning,
+        "duplicate-names",
+        "Repeated file names: extracting can overwrite one copy with another",
+    );
+    let mut copies: HashMap<&[u8], u64> = HashMap::new();
     for entry in entries {
-        if !names.insert(&*entry.name) {
-            repeated.add(&entry.name);
+        let count = copies.entry(&*entry.name).or_default();
+        *count += 1;
+        if *count == 2 {
+            let tally = if damaged.contains(&*entry.name) {
+                &mut split
+            } else {
+                &mut repeated
+            };
+            tally.add(&entry.name);
         }
     }
-    repeated.report(
-        Severity::Info,
-        "duplicate-names",
-        "Repeated file names: extracting may overwrite one copy with another",
-        findings,
-    );
+    split.report(findings);
+    repeated.report(findings);
 
-    let has = |name: &str| names.contains(name.as_bytes());
+    let has = |name: &str| copies.contains_key(name.as_bytes());
     if !has("collection_context.json") {
         // An encrypted capture keeps its members inside `data.zip`.
         return has("metadata.json") && has("data.zip");
@@ -622,7 +633,7 @@ fn check_names(entries: &[Entry], findings: &mut Vec<Finding>) -> bool {
     if !missing.is_empty() {
         findings.push(Finding {
             count: missing.len() as u64,
-            example: Some(missing.join(", ")),
+            examples: vec![missing.join(", ")],
             ..finding(
                 Severity::Warning,
                 "missing-member",

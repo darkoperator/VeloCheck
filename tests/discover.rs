@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 mod common;
 
 use std::fs;
@@ -360,8 +361,28 @@ fn bundle_with_a_bad_entry_is_still_searched() {
     assert_eq!(verdicts(&capture.children), [("C.zip", Pass)]);
     assert_eq!(capture.diagnosis.verdict, Fail);
     let conclusion = &capture.diagnosis.conclusion;
-    assert!(conclusion.starts_with("The zip is damaged"), "{conclusion}");
+    assert!(
+        conclusion.starts_with("1 file inside the zip is damaged"),
+        "{conclusion}"
+    );
     assert!(conclusion.contains("1 passed"), "{conclusion}");
+}
+
+#[test]
+fn repeated_names_in_a_zip_that_is_not_a_capture_are_explained() {
+    let mut zip = stored_zip(&[("a1", b"one"), ("a2", b"two")]);
+    while let Some(at) = zip.windows(2).position(|window| window == b"a2") {
+        zip[at + 1] = b'1';
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let report = check(&[&write_file(dir.path(), "notes.zip", &zip)]);
+    let diagnosis = &only(&report).diagnosis;
+    assert_eq!(diagnosis.verdict, Warn);
+    assert!(
+        diagnosis.conclusion.contains("overwrite one copy"),
+        "{diagnosis:?}"
+    );
+    assert_eq!(diagnosis.actions.len(), 1, "{diagnosis:?}");
 }
 
 #[test]

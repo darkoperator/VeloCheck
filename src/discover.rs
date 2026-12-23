@@ -762,7 +762,8 @@ impl Run<'_> {
             .unwrap_or_default();
 
         let mut diagnosis = diagnose(Some(&zip), log.as_ref());
-        let plain = zip.state == ZipState::Intact && !zip.is_capture && log.is_none();
+        // A warning's own conclusion is kept: it gives the reason.
+        let plain = diagnosis.verdict == Verdict::Pass && !zip.is_capture && log.is_none();
         if plain {
             diagnosis.conclusion = if children.is_empty() {
                 "The zip is intact. It is not a Velociraptor capture.".to_string()

@@ -16,7 +16,35 @@ pub struct Finding {
     pub code: &'static str,
     pub title: String,
     pub count: u64,
-    pub example: Option<String>,
+    /// Distinct, in the order found, and at most [`MAX_EXAMPLES`]. `count` is
+    /// the total.
+    pub examples: Vec<String>,
+}
+
+/// Most examples kept for a finding.
+pub const MAX_EXAMPLES: usize = 100;
+/// Longest example, in characters.
+const MAX_EXAMPLE_LENGTH: usize = 300;
+
+impl Finding {
+    /// Keeps the start of `text` as an example, unless it is known already or
+    /// there are enough.
+    pub(crate) fn add_example(&mut self, text: &str) {
+        if self.examples.len() < MAX_EXAMPLES {
+            let text = excerpt(text);
+            if !self.examples.iter().any(|known| known == text) {
+                self.examples.push(text.to_string());
+            }
+        }
+    }
+}
+
+/// The start of a text, cut on a character boundary.
+pub(crate) fn excerpt(text: &str) -> &str {
+    match text.char_indices().nth(MAX_EXAMPLE_LENGTH) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
