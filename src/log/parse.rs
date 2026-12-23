@@ -13,7 +13,7 @@ const MAX_LINE: usize = 1 << 20;
 
 static TEXT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\[[A-Za-z]+\] (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?: (.*))?$",
+        r"^\[([A-Za-z]+)\] (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?: (.*))?$",
     )
     .unwrap()
 });
@@ -32,6 +32,8 @@ pub(super) struct Line {
     /// A `message`-keyed record with a time in epoch seconds, which only
     /// `log.json` writes, so it needs no marker.
     pub from_log_json: bool,
+    /// Whether the line was logged at the ERROR level.
+    pub error_level: bool,
     pub message: String,
 }
 
@@ -84,15 +86,17 @@ pub(super) fn parse_line(text: &str, embedded: bool) -> Line {
     if let Some(found) = TEXT_LINE.captures(text) {
         return Line {
             format: Some(LogFormat::Text),
-            time: Some(found[1].to_string()),
+            time: Some(found[2].to_string()),
             from_log_json: false,
-            message: tidy(found.get(2).map_or("", |message| message.as_str())),
+            error_level: is_error(&found[1]),
+            message: tidy(found.get(3).map_or("", |message| message.as_str())),
         };
     }
     Line {
         format: None,
         time: None,
         from_log_json: false,
+        error_level: false,
         message: tidy(text),
     }
 }
@@ -104,7 +108,7 @@ fn parse_json(text: &str, embedded: bool) -> Option<Line> {
         return None;
     }
     let record: Value = serde_json::from_str(text).ok()?;
-    record.get("level")?.as_str()?;
+    let level = record.get("level")?.as_str()?;
     let (message, format) = match record.get("msg").and_then(Value::as_str) {
         Some(message) => (message, LogFormat::JsonLines),
         None => (record.get("message")?.as_str()?, LogFormat::Embedded),
@@ -124,8 +128,13 @@ fn parse_json(text: &str, embedded: bool) -> Option<Line> {
             .and_then(Value::as_str)
             .map(tidy)
             .or(epoch),
+        error_level: is_error(level),
         message: tidy(message),
     })
+}
+
+fn is_error(level: &str) -> bool {
+    level.eq_ignore_ascii_case("error")
 }
 
 /// Formats epoch seconds as `2026-01-01T00:00:00Z`, for years 1970 to 9999.

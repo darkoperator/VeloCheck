@@ -267,3 +267,13 @@ fn epoch_time_does_not_identify_a_msg_keyed_log() {
         assert!(run(log, false).is_none(), "{key}");
     }
 }
+
+#[test]
+fn temp_dir_is_not_taken_from_a_collected_file_name() {
+    for start in ["Collecting file", "Found ", "auto: Selecting glob"] {
+        let report = text(&[&format!(
+            r"{start} C:\a\switch to tempfile backing on C:\Fake\x"
+        )]);
+        assert_eq!(report.temp_dir, None, "{start}");
+    }
+}

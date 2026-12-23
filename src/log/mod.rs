@@ -1,6 +1,7 @@
 //! Reads a Velociraptor log and summarizes what it says about the collection.
 
 pub mod parse;
+pub mod rules;
 
 use std::io::{self, BufRead};
 use std::sync::LazyLock;
@@ -51,6 +52,7 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
     let mut detection_lines = 0;
     let mut collection_completed = false;
     let mut buffer = Vec::new();
+    let mut findings = rules::Findings::default();
 
     while parse::read_line(&mut reader, &mut buffer)? {
         report.lines += 1;
@@ -79,6 +81,7 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
         }
         collection_completed |= line.message.starts_with("Collection completed in ");
         note_facts(&mut report, &line.message);
+        findings.add(&line.message, line.error_level);
         report.last_message = Some(line.message);
     }
 
@@ -93,6 +96,8 @@ pub fn analyze(mut reader: impl BufRead, embedded: bool) -> io::Result<Option<Lo
         LogFormat::JsonLines if hashed || collection_completed => Completion::Complete,
         LogFormat::Text | LogFormat::JsonLines => Completion::StoppedEarly,
     };
+    report.findings = findings.into_sorted();
+    report.out_of_space = report.findings.iter().any(|f| f.code == "out-of-space");
     Ok(Some(report))
 }
 
@@ -109,7 +114,10 @@ fn note_facts(report: &mut LogReport, message: &str) {
     if let Some(found) = OUTPUT_PREFIX.captures(message) {
         report.output_prefix = Some(found[1].to_string());
     }
+    // A collected file's name can hold the switch message, so of the progress
+    // lines only Velociraptor's own tempfile removal is trusted.
     if report.temp_dir.is_none()
+        && (!rules::is_progress(message) || message.starts_with("tempfile: removed"))
         && let Some(found) = TEMP_FILE.captures(message)
     {
         report.temp_dir = windows_parent(&found[1]);
