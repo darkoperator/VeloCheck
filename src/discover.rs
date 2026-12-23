@@ -1058,18 +1058,18 @@ fn worst(children: &[CaptureReport]) -> Option<Verdict> {
 
 /// How the captures in a bundle did.
 #[derive(Default)]
-struct Counts {
-    passed: u64,
-    warned: u64,
-    failed: u64,
-    not_captures: u64,
+pub(crate) struct Counts {
+    pub(crate) passed: u64,
+    pub(crate) warned: u64,
+    pub(crate) failed: u64,
+    pub(crate) not_captures: u64,
 }
 
 impl Counts {
     /// Counts what is in nested bundles, not the bundles. The exceptions are a
     /// bundle that did worse than its contents, as it may have lost captures,
     /// and one that is also a capture.
-    fn add(&mut self, children: &[CaptureReport]) {
+    pub(crate) fn add(&mut self, children: &[CaptureReport]) {
         for child in children {
             self.add(&child.children);
             let verdict = child.diagnosis.verdict;

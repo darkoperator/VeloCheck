@@ -12,7 +12,8 @@ const GAP_CODES: [&str; 4] = [
     "possible-resource-limit",
 ];
 
-const RE_COLLECT_COMMAND: &str = r"`Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\`";
+pub(crate) const RE_COLLECT_COMMAND: &str =
+    r"`Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\`";
 const COMMAND_NOTE: &str = "E: is an example. The zip is written to the output folder, so changing only the temp folder may not help.";
 const HASH_NOT_COMPARED: &str = "The hash was not compared in this quick check.";
 const STOPPED_CAUSES: &str = "a full disk, a removed drive, or a stopped process";
