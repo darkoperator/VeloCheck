@@ -74,3 +74,17 @@ pub struct ZipReport {
     pub is_capture: bool,
     pub findings: Vec<Finding>,
 }
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Diagnosis {
+    pub verdict: Verdict,
+    pub conclusion: String,
+    pub actions: Vec<String>,
+}
