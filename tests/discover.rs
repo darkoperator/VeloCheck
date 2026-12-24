@@ -61,7 +61,10 @@ fn names(captures: &[CaptureReport]) -> Vec<&str> {
 fn verdicts(captures: &[CaptureReport]) -> Vec<(&str, Verdict)> {
     captures
         .iter()
-        .map(|c| (c.name.rsplit('/').next().unwrap(), c.diagnosis.verdict))
+        .map(|c| {
+            let name = c.name.rsplit(['/', '\\']).next().unwrap();
+            (name, c.diagnosis.verdict)
+        })
         .collect()
 }
 
