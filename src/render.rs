@@ -411,6 +411,9 @@ fn summary(report: &RunReport) -> String {
     if !report.skipped.is_empty() {
         summary += &format!(", {} skipped", report.skipped.len());
     }
+    if report.filtered_out > 0 {
+        summary += &format!(", {} filtered out", report.filtered_out);
+    }
     summary
 }
 

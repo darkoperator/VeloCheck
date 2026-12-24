@@ -10,6 +10,7 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::diagnose::{Hashes, NotUsed, ZipOfLog, diagnose, diagnose_unmatched, without_zip};
+use crate::filter::Wildcard;
 use crate::log::{self, parse::clean};
 use crate::model::{Completion, Diagnosis, LogReport, Severity, Verdict, ZipReport, ZipState};
 use crate::source::{Source, is_read_failure};
@@ -30,11 +31,15 @@ const UNFINISHED: &str = "an unfinished download; download it again";
 const EMPTY_LOG: &str = "this log is empty";
 const NOT_A_LOG: &str = "this is not a Velociraptor log";
 const NOTHING_FOUND: &str = "no capture zip or log was found in this folder";
+const NOTHING_MATCHES: &str = "no capture zip or log in this folder matches the filter";
 const SYMLINK: &str = "a symbolic link; name it to check its target";
 
 pub struct Options {
     /// Check only the structure of each zip.
     pub quick: bool,
+    /// Of the files in folders, check only those whose name matches one of
+    /// these. Empty to check all.
+    pub filters: Vec<Wildcard>,
 }
 
 /// What was found about one zip, or about a log that has no zip.
@@ -58,6 +63,8 @@ pub struct RunReport {
     pub errors: Vec<String>,
     /// Everything deliberately not searched, with the reason.
     pub skipped: Vec<String>,
+    /// How many files in folders were left out because of `Options::filters`.
+    pub filtered_out: usize,
 }
 
 /// Checks the given zips and logs, and those found in the given folders.
@@ -72,7 +79,7 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
         skipped: Vec::new(),
         logs: Vec::new(),
     };
-    let (files, named) = Search::new(&mut run).find(inputs);
+    let (files, named, mut filtered_out) = Search::new(&mut run, &opts.filters).find(inputs);
     let only_files = inputs.iter().all(|input| input.is_file());
     let (zips, logs): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| file.kind == Kind::Zip);
     // Naming one of each and nothing else says that they belong together.
@@ -167,6 +174,8 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
         }
         _ => None,
     }));
+    // A zip can have a log that does not match itself.
+    filtered_out.retain(|path| !disk_logs.files.contains_key(path));
     let place = |item: &Checked| match item {
         Checked::Zip(zip) => PathBuf::from(&zip.place),
         Checked::Log(id, _) => PathBuf::from(&run.logs[*id].place),
@@ -186,6 +195,7 @@ pub fn run(inputs: &[PathBuf], opts: &Options, progress: &(dyn Fn(u64) + Sync)) 
             .collect(),
         errors: run.errors,
         skipped: run.skipped,
+        filtered_out: filtered_out.len(),
     }
 }
 
@@ -241,6 +251,9 @@ impl FoundFile {
 /// Collects the files to check.
 struct Search<'r, 'p> {
     run: &'r mut Run<'p>,
+    filters: &'r [Wildcard],
+    /// The files that no filter matches, as `entry_path` gives them.
+    filtered_out: HashSet<PathBuf>,
     files: HashMap<PathBuf, FoundFile>,
     /// Folders already searched or skipped, without symlinks.
     folders: HashSet<PathBuf>,
@@ -251,9 +264,11 @@ struct Search<'r, 'p> {
 }
 
 impl<'r, 'p> Search<'r, 'p> {
-    fn new(run: &'r mut Run<'p>) -> Self {
+    fn new(run: &'r mut Run<'p>, filters: &'r [Wildcard]) -> Self {
         Self {
             run,
+            filters,
+            filtered_out: HashSet::new(),
             files: HashMap::new(),
             folders: HashSet::new(),
             named: HashSet::new(),
@@ -261,13 +276,16 @@ impl<'r, 'p> Search<'r, 'p> {
         }
     }
 
-    /// Gives every file once, sorted by path, and `named`.
-    fn find(mut self, inputs: &[PathBuf]) -> (Vec<FoundFile>, HashSet<PathBuf>) {
+    /// Gives every file once, sorted by path, then `named` and `filtered_out`.
+    fn find(mut self, inputs: &[PathBuf]) -> (Vec<FoundFile>, HashSet<PathBuf>, HashSet<PathBuf>) {
         for input in inputs {
+            let filtered_before = self.filtered_out.len();
             let added = match fs::metadata(input) {
                 Ok(metadata) if metadata.is_dir() => {
                     if self.search(input) {
                         Ok(())
+                    } else if self.filtered_out.len() > filtered_before {
+                        Err(io::Error::other(NOTHING_MATCHES))
                     } else {
                         Err(io::Error::other(NOTHING_FOUND))
                     }
@@ -283,9 +301,22 @@ impl<'r, 'p> Search<'r, 'p> {
             }
         }
         self.list_extracted();
+        // The user can also have named a file that does not match.
+        let (named, files) = (&self.named, &self.files);
+        self.filtered_out
+            .retain(|path| !named.contains(path) && !files.contains_key(path));
         let mut files: Vec<_> = self.files.into_values().collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        (files, self.named)
+        (files, self.named, self.filtered_out)
+    }
+
+    fn is_wanted(&self, name: &str) -> bool {
+        // An unfinished download is also known by the name it would have had.
+        let finished = is_unfinished_download(name).then(|| stem(name));
+        let matches = |filter: &Wildcard| {
+            filter.matches(name) || finished.is_some_and(|name| filter.matches(name))
+        };
+        self.filters.is_empty() || self.filters.iter().any(matches)
     }
 
     fn add(&mut self, path: &Path, kind: Kind, named: bool) -> io::Result<()> {
@@ -378,6 +409,15 @@ impl<'r, 'p> Search<'r, 'p> {
                 None
             };
             if is_stub {
+                continue;
+            }
+            let is_candidate = kind.is_some() || is_unfinished_download(&name);
+            let is_folder = entry.path_is_symlink() && path.is_dir();
+            if is_candidate && !is_folder && !self.is_wanted(&name) {
+                if entry.path_is_symlink() || entry.file_type().is_file() {
+                    let entry = entry_path(path).unwrap_or_else(|_| path.to_path_buf());
+                    self.filtered_out.insert(entry);
+                }
                 continue;
             }
             if entry.path_is_symlink() {

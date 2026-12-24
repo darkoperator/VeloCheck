@@ -116,7 +116,7 @@ fn usage_errors_exit_3_and_help_exits_0() {
     let (code, out) = check(&["--help"], &[]);
     assert_eq!(code, 0);
     assert!(out.contains("<file-or-folder>..."), "{out}");
-    for flag in ["--quick", "--verbose", "--json", "--no-color"] {
+    for flag in ["--filter", "--quick", "--verbose", "--json", "--no-color"] {
         assert!(out.contains(flag), "{out}");
     }
     assert!(out.contains("not fully verified"), "{out}");
@@ -366,6 +366,7 @@ fn report_of(text: &str) -> RunReport {
         }],
         errors: vec![format!("error {text}")],
         skipped: vec![format!("skip {text}")],
+        filtered_out: 0,
     }
 }
 
@@ -680,4 +681,37 @@ fn empty_folder_beside_a_good_capture_exits_3() {
     assert!(out.contains("PASS  "), "{out}");
     assert!(out.contains("ERROR     "), "{out}");
     assert!(out.contains("no capture zip or log"), "{out}");
+}
+
+#[test]
+fn filter_is_applied_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), "HOST01.zip", &zip);
+    write_file(dir.path(), "HOST02.zip", truncate(&zip, 60));
+
+    let (code, out) = check(&["--filter", "*host01*"], &[dir.path()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.ends_with("\n1 passed, 0 warned, 0 failed, 1 filtered out\n"),
+        "{out}"
+    );
+
+    let (code, out) = check(&["--json", "--filter", "*host01*"], &[dir.path()]);
+    assert_eq!(code, 0, "{out}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["filtered_out"], 1);
+
+    let (code, out) = check(&["--filter", "HOST03*"], &[dir.path()]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("matches the filter"), "{out}");
+
+    let output = velocheck()
+        .args(["--filter", "captures/*.zip"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot have a folder"), "{stderr}");
 }

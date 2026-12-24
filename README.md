@@ -39,8 +39,23 @@ The program is `target/release/velocheck`. Copy it anywhere on your `PATH`; it n
 You can give zips, logs and folders. Folders are searched with their subfolders. On Windows, give the folder instead of
 `*.zip`: cmd and PowerShell do not expand it.
 
+To check only some of the files in a folder, use wildcards:
+
+    velocheck captures/ --filter "*HOST01*"
+    velocheck captures/ --filter "*DC*" --filter "*SQL*"
+
+`*` is any text and `?` is any one character. The pattern must match the whole file name, without its folder; upper and
+lower case are the same. Keep the quotes, or the shell may expand the pattern itself.
+
+- Files that you name are always checked, and so is everything inside a zip that matches.
+- A zip that matches still gets the log with its name in the same folder. A log with another name must match too, or it
+  is not compared by hash.
+- The last line says how many files were filtered out, as does `filtered_out` in the `--json` output. If nothing in a
+  folder matches, the exit code is 3.
+
 | Flag | Effect |
 |---|---|
+| `--filter <pattern>` | In folders, check only files whose name matches. Can be repeated. |
 | `--quick` | Check only the zip's structure. The result is "not fully verified". |
 | `--verbose` | Also show harmless messages, and up to 100 examples of each finding. |
 | `--json` | Print machine-readable JSON. |

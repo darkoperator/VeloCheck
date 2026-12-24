@@ -26,7 +26,17 @@ fn check(inputs: &[&Path]) -> RunReport {
 
 fn check_with(inputs: &[&Path], quick: bool) -> RunReport {
     let inputs: Vec<PathBuf> = inputs.iter().map(|path| path.to_path_buf()).collect();
-    run(&inputs, &Options { quick }, &|_| {})
+    let filters = Vec::new();
+    run(&inputs, &Options { quick, filters }, &|_| {})
+}
+
+fn check_filtered(inputs: &[&Path], filters: &[&str]) -> RunReport {
+    let inputs: Vec<PathBuf> = inputs.iter().map(|path| path.to_path_buf()).collect();
+    let options = Options {
+        quick: false,
+        filters: filters.iter().map(|f| f.parse().unwrap()).collect(),
+    };
+    run(&inputs, &options, &|_| {})
 }
 
 /// The report's only capture, from a run without errors.
@@ -1608,7 +1618,11 @@ fn progress_receives_every_hashed_byte() {
         write_file(dir.path(), "B.zip", &zip),
     ];
     let total = AtomicU64::new(0);
-    run(&paths, &Options { quick: false }, &|bytes| {
+    let options = Options {
+        quick: false,
+        filters: Vec::new(),
+    };
+    run(&paths, &options, &|bytes| {
         total.fetch_add(bytes, Ordering::Relaxed);
     });
     assert_eq!(total.into_inner(), 2 * zip.len() as u64);
@@ -2339,4 +2353,93 @@ fn warnings_are_counted_for_an_unmatched_zip_too() {
             "The zip is intact. {NO_LOG_MATCHES} The log also has 1 warning that does not change this result; review it."
         )
     );
+}
+
+#[test]
+fn filter_chooses_files_in_folders_and_subfolders() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), "HOST01.zip", &zip);
+    write_file(dir.path(), "HOST02.zip", &zip);
+    write_file(&sub, "host01-b.ZIP", &zip);
+    write_file(&sub, "DC1.zip", &zip);
+    write_file(&sub, "notes.txt", b"not counted");
+
+    let report = check_filtered(&[dir.path()], &["host01*"]);
+    let expected = [("HOST01.zip", Pass), ("host01-b.ZIP", Pass)];
+    assert_eq!(verdicts(&report.captures), expected);
+    assert_eq!(report.filtered_out, 2);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let report = check_filtered(&[dir.path()], &["host01.*", "DC?.zip"]);
+    let expected = [("HOST01.zip", Pass), ("DC1.zip", Pass)];
+    assert_eq!(verdicts(&report.captures), expected);
+    assert_eq!(report.filtered_out, 2);
+}
+
+#[test]
+fn filtered_zip_keeps_the_log_with_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    write_file(dir.path(), "C.zip", &zip);
+    write_file(dir.path(), "C.log", &log_for(&zip));
+    write_file(dir.path(), "other.log", &log_for(b"other"));
+
+    let report = check_filtered(&[dir.path()], &["*.zip"]);
+    assert!(only(&report).log.is_some());
+    // The log that was used is not one that was left out.
+    assert_eq!(report.filtered_out, 1);
+}
+
+#[test]
+fn filter_leaves_named_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let named = write_file(dir.path(), "A.zip", &zip);
+    write_file(dir.path(), "B.zip", &zip);
+
+    for inputs in [[named.as_path(), dir.path()], [dir.path(), &named]] {
+        let report = check_filtered(&inputs, &["B*"]);
+        assert_eq!(
+            verdicts(&report.captures),
+            [("A.zip", Pass), ("B.zip", Pass)]
+        );
+        assert_eq!(report.filtered_out, 0);
+    }
+}
+
+#[test]
+fn filter_checks_everything_in_a_matching_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = stored_zip(CAPTURE);
+    let outer = stored_zip(&[("A.zip", &zip), ("B.zip", &zip)]);
+    write_file(dir.path(), "bundle.zip", &outer);
+
+    let report = check_filtered(&[dir.path()], &["bundle*"]);
+    assert_eq!(only(&report).children.len(), 2);
+}
+
+#[test]
+fn folder_in_which_nothing_matches_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "A.zip", &stored_zip(CAPTURE));
+
+    let report = check_filtered(&[dir.path()], &["B*"]);
+    assert!(report.captures.is_empty());
+    assert!(only_line(&report.errors).contains("matches the filter"));
+    assert_eq!(report.filtered_out, 1);
+}
+
+#[test]
+fn filter_applies_to_unfinished_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "A.zip", &stored_zip(CAPTURE));
+    write_file(dir.path(), "A2.zip.part", b"PK");
+    write_file(dir.path(), "B.zip.part", b"PK");
+
+    let report = check_filtered(&[dir.path()], &["A*.zip"]);
+    assert!(only_line(&report.skipped).contains("A2.zip.part"));
+    assert_eq!(report.filtered_out, 1);
 }

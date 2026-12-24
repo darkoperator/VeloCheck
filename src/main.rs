@@ -9,6 +9,7 @@ use anstream::{AutoStream, ColorChoice};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use velocheck::discover::{self, Options, RunReport};
+use velocheck::filter::Wildcard;
 use velocheck::log::parse::clean;
 use velocheck::model::Verdict;
 use velocheck::render;
@@ -29,6 +30,10 @@ struct Args {
     /// Capture zips, logs, or folders to search for them
     #[arg(required = true, value_name = "file-or-folder")]
     paths: Vec<PathBuf>,
+    /// In folders, check only files whose name matches, such as "*HOST01*".
+    /// `*` is any text and `?` any one character. Use quotes. Can be repeated
+    #[arg(long = "filter", value_name = "pattern")]
+    filters: Vec<Wildcard>,
     /// Check only the structure of each zip; the result is not fully verified
     #[arg(long)]
     quick: bool,
@@ -61,7 +66,10 @@ fn main() -> ExitCode {
     };
 
     let bar = progress_bar(args.json);
-    let options = Options { quick: args.quick };
+    let options = Options {
+        quick: args.quick,
+        filters: args.filters.clone(),
+    };
     let report = discover::run(&args.paths, &options, &|bytes| bar.inc(bytes));
     bar.finish_and_clear();
 
