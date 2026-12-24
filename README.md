@@ -38,6 +38,18 @@ Copy `velocheck` anywhere on your `PATH`; it needs no other files. It is not not
 if you download it with a browser. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has
 its SHA-256 and says how to allow it.
 
+### Windows
+
+Download [VeloCheck 0.1.0 for Windows](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-windows-x86_64.zip)
+(64-bit, x86-64), or do it in PowerShell:
+
+    curl.exe -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-windows-x86_64.zip
+    Expand-Archive velocheck-0.1.0-windows-x86_64.zip -DestinationPath .
+    .\velocheck-0.1.0-windows-x86_64\velocheck.exe --help
+
+Copy `velocheck.exe` anywhere on your `PATH`; it needs no other files. It is not code-signed, so Windows SmartScreen may
+warn about it. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has its SHA-256.
+
 ### From source
 
 You need [Rust](https://rustup.rs) 1.95 or later.
@@ -176,7 +188,7 @@ It does not repair or extract zips, decrypt files, or analyze evidence.
 - A zip inside another zip is checked only if it is stored there without encryption or compression. If not, VeloCheck
   says so: extract it, then check it.
 - The re-collect command comes from Velociraptor's source code and help text. It has not been tried on Windows.
-- VeloCheck has been tested only on macOS.
+- VeloCheck has been tested only on macOS and Windows 11.
 
 ## License
 
