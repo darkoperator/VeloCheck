@@ -25,6 +25,21 @@ without a log is checked with the `log.json` inside it.
 
 ## Install
 
+### Mac
+
+Download [VeloCheck 0.1.0 for Mac](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-macos-universal.tar.gz)
+(Apple Silicon and Intel), or do it in Terminal:
+
+    curl -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-macos-universal.tar.gz
+    tar -xzf velocheck-0.1.0-macos-universal.tar.gz
+    ./velocheck-0.1.0-macos-universal/velocheck --help
+
+Copy `velocheck` anywhere on your `PATH`; it needs no other files. It is not notarized by Apple, so macOS may block it
+if you download it with a browser. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has
+its SHA-256 and says how to allow it.
+
+### From source
+
 You need [Rust](https://rustup.rs) 1.95 or later.
 
     git clone https://github.com/DarkOperator/VeloCheck.git
