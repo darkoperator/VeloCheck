@@ -3,6 +3,10 @@ name = "velocheck"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+description = "Checks whether Velociraptor capture zips and their logs are usable"
+license = "MIT"
+repository = "https://github.com/DarkOperator/VeloCheck"
+readme = "README.md"
 
 [dependencies]
 anstream = "1.0.1"

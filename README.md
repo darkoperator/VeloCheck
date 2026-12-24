@@ -23,13 +23,50 @@ shows an unfinished collection, a warning, or another run. If it adds nothing, i
 If a zip and a log are still left over, both say that no match was found: give them the same name in one folder. A zip
 without a log is checked with the `log.json` inside it.
 
-## Build
+## Install
 
-You need Rust 1.95 or later.
+You need [Rust](https://rustup.rs) 1.95 or later.
 
+    git clone https://github.com/DarkOperator/VeloCheck.git
+    cd VeloCheck
     cargo build --release
 
-The program is `target/release/velocheck`. Copy it anywhere on your `PATH`; it needs no other files.
+The program is `target/release/velocheck` (`velocheck.exe` on Windows). Copy it anywhere on your `PATH`; it needs no
+other files. Or let Cargo install it:
+
+    cargo install --git https://github.com/DarkOperator/VeloCheck
+
+## Quick start
+
+1. Put the capture zip and its `.log` in one folder, with the same name: `Collection-HOST01.zip` and
+   `Collection-HOST01.log`.
+2. Check the folder:
+
+       velocheck captures/
+
+3. Read the `RESULT` line of each capture, and do what its `ACTION` lines say. See [Results](#results).
+
+Example output (hashes shortened):
+
+```
+PASS  captures/Collection-HOST01.zip   5.0 KB, 6 entries
+  SHA-256   bc87bd8a...
+  INFO      Collection started 2026-01-01T10:00:00Z, ended 2026-01-01T10:05:00Z
+  RESULT    The zip is intact and matches the log's hash.
+
+FAIL  captures/Collection-HOST02.zip   3.0 KB, no readable entries
+  SHA-256   bb37caa2...
+  CRITICAL  The end of the zip is missing or damaged
+  INFO      Collection started 2026-01-01T10:00:00Z, last log entry 2026-01-01T10:02:00Z
+  RESULT    The zip is damaged, and the log stops before the collection finished. The likely cause
+            is that the collection was interrupted by a full disk, a removed drive, or a stopped
+            process.
+  ACTION    Re-collect to a drive with more free space:
+            `Collector.exe -- --tempdir E:\Temp --args OutputPrefix=E:\` E: is an example. The zip
+            is written to the output folder, so changing only the temp folder may not help.
+
+1 passed, 0 warned, 1 failed
+```
 
 ## Use
 
@@ -125,3 +162,7 @@ It does not repair or extract zips, decrypt files, or analyze evidence.
   says so: extract it, then check it.
 - The re-collect command comes from Velociraptor's source code and help text. It has not been tried on Windows.
 - VeloCheck has been tested only on macOS.
+
+## License
+
+[MIT](LICENSE)
