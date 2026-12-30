@@ -2245,10 +2245,13 @@ fn siblings_of_an_encrypted_data_zip_are_checked() {
     assert_eq!(capture.diagnosis.verdict, Fail);
 
     // On its own, a protected capture is only partly verified.
-    let zip = with_encrypted_data_zip(&[("metadata.json", b"{}")]);
-    let report = check(&[&write_file(dir.path(), "C.zip", &zip)]);
-    assert!(only(&report).children.is_empty());
-    assert_eq!(only(&report).diagnosis.verdict, Warn);
+    // Without a certificate, it has no `metadata.json`.
+    for others in [&[("metadata.json", &b"{}"[..])][..], &[]] {
+        let zip = with_encrypted_data_zip(others);
+        let report = check(&[&write_file(dir.path(), "C.zip", &zip)]);
+        assert!(only(&report).children.is_empty());
+        assert_eq!(only(&report).diagnosis.verdict, Warn);
+    }
 }
 
 #[test]

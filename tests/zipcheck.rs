@@ -104,8 +104,36 @@ fn encrypted_container_is_a_capture_without_member_check() {
     assert_eq!(codes(&report), ["encrypted"]);
 }
 
+/// A zip whose first entry is an encrypted `data.zip`.
+fn password_protected(others: &[&str]) -> Vec<u8> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let encrypted = options.with_aes_encryption(AesMode::Aes256, "password");
+    writer.start_file("data.zip", encrypted).unwrap();
+    writer.write_all(b"x").unwrap();
+    for name in others {
+        writer.start_file(*name, options).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// With a password instead of a certificate, there is no `metadata.json`.
+#[test]
+fn lone_encrypted_data_zip_is_a_capture() {
+    let report = full(&password_protected(&[]));
+    assert_eq!(report.state, ZipState::Partial);
+    assert!(report.is_capture);
+    assert_eq!(codes(&report), ["encrypted"]);
+}
+
+#[test]
+fn encrypted_data_zip_beside_other_files_is_not_a_capture() {
+    assert!(!full(&password_protected(&["notes.txt"])).is_capture);
+}
+
 #[test]
 fn data_zip_that_is_not_encrypted_does_not_make_a_capture() {
+    assert!(!full(&stored_zip(&[("data.zip", b"x")])).is_capture);
     let report = full(&stored_zip(&[("metadata.json", b"{}"), ("data.zip", b"x")]));
     assert_eq!(report.state, ZipState::Intact);
     assert!(!report.is_capture);

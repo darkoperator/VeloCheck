@@ -676,7 +676,10 @@ fn check_names(entries: &[Entry], damaged: &HashSet<&[u8]>, findings: &mut Vec<F
 
     let has = |name: &str| copies.contains_key(name.as_bytes());
     if !has("collection_context.json") {
-        return has("metadata.json") && entries.iter().any(Entry::is_protected_capture);
+        // Only a certificate needs `metadata.json`, for the encrypted password.
+        // With a plain password, `data.zip` is all there is.
+        return (has("metadata.json") || entries.len() == 1)
+            && entries.iter().any(Entry::is_protected_capture);
     }
     let missing: Vec<&str> = EXPECTED_MEMBERS
         .into_iter()

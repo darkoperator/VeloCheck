@@ -77,7 +77,8 @@ captures get integrity checks only.
 A name that appears more than once is a warning, because extracting can overwrite
 one copy with another. If a copy is damaged, it is reported as a split file.
 
-A protected capture holds `metadata.json` and an encrypted `data.zip`. Only that
+A protected capture holds an encrypted `data.zip`: with `metadata.json` if a
+certificate protects it, or alone if a password does. Only that
 `data.zip` is left unchecked, and the zip is "partly verified"; other zips and
 logs beside it are checked. If `data.zip` is not encrypted, the zip is an
 ordinary bundle.
