@@ -34,9 +34,8 @@ Download [VeloCheck 0.1.0 for Mac](https://github.com/DarkOperator/VeloCheck/rel
     tar -xzf velocheck-0.1.0-macos-universal.tar.gz
     ./velocheck-0.1.0-macos-universal/velocheck --help
 
-Copy `velocheck` anywhere on your `PATH`; it needs no other files. It is not notarized by Apple, so macOS may block it
-if you download it with a browser. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has
-its SHA-256 and says how to allow it.
+Copy `velocheck` anywhere on your `PATH`; it needs no other files. It is signed and notarized by Apple. The
+[release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has its SHA-256.
 
 ### Windows
 
