@@ -27,27 +27,27 @@ without a log is checked with the `log.json` inside it.
 
 ### Mac
 
-Download [VeloCheck 0.1.0 for Mac](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-macos-universal.tar.gz)
+Download [VeloCheck 0.1.1 for Mac](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.1/velocheck-0.1.1-macos-universal.tar.gz)
 (Apple Silicon and Intel), or do it in Terminal:
 
-    curl -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-macos-universal.tar.gz
-    tar -xzf velocheck-0.1.0-macos-universal.tar.gz
-    ./velocheck-0.1.0-macos-universal/velocheck --help
+    curl -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.1/velocheck-0.1.1-macos-universal.tar.gz
+    tar -xzf velocheck-0.1.1-macos-universal.tar.gz
+    ./velocheck-0.1.1-macos-universal/velocheck --help
 
 Copy `velocheck` anywhere on your `PATH`; it needs no other files. It is signed and notarized by Apple. The
-[release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has its SHA-256.
+[release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.1) has its SHA-256.
 
 ### Windows
 
-Download [VeloCheck 0.1.0 for Windows](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-windows-x86_64.zip)
+Download [VeloCheck 0.1.1 for Windows](https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.1/velocheck-0.1.1-windows-x86_64.zip)
 (64-bit, x86-64), or do it in PowerShell:
 
-    curl.exe -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.0/velocheck-0.1.0-windows-x86_64.zip
-    Expand-Archive velocheck-0.1.0-windows-x86_64.zip -DestinationPath .
-    .\velocheck-0.1.0-windows-x86_64\velocheck.exe --help
+    curl.exe -LO https://github.com/DarkOperator/VeloCheck/releases/download/v0.1.1/velocheck-0.1.1-windows-x86_64.zip
+    Expand-Archive velocheck-0.1.1-windows-x86_64.zip -DestinationPath .
+    .\velocheck-0.1.1-windows-x86_64\velocheck.exe --help
 
 Copy `velocheck.exe` anywhere on your `PATH`; it needs no other files. It is not code-signed, so Windows SmartScreen may
-warn about it. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.0) has its SHA-256.
+warn about it. The [release page](https://github.com/DarkOperator/VeloCheck/releases/tag/v0.1.1) has its SHA-256.
 
 ### From source
 
